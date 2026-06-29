@@ -58,13 +58,21 @@ _PERSON_EXPAND_RATIO = 3.0
 
 @dataclass
 class TrackedRod:
-    """一根被跟踪的杆 + 关联的人体姿态 + 动作状态"""
+    """一根被跟踪的杆 + 关联的人体姿态 + 动作状态 + 方向"""
     track_id: int
     rod_bbox: np.ndarray          # (x1, y1, x2, y2) 杆检测框
     confidence: float
     person_keypoints: np.ndarray  # (17, 3) 关联人的关键点
     person_bbox: np.ndarray       # 扩展后的人体区域
     action: RodAction             # 当前动作状态
+    orientation: str = "unknown"  # "horizontal" | "vertical"
+
+
+def classify_orientation(bbox: np.ndarray) -> str:
+    """根据 bbox 宽高比判断杆方向: w > h = 水平, h > w = 竖直"""
+    w = bbox[2] - bbox[0]
+    h = bbox[3] - bbox[1]
+    return "horizontal" if w > h else "vertical"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -88,8 +96,23 @@ def compute_iou_matrix(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# ByteTrack (IoU-based for rod)
+# ByteTrack (center-distance based for rod, robust to fast motion)
 # ═══════════════════════════════════════════════════════════════════════════════
+
+def compute_center_dist_matrix(
+    boxes_a: np.ndarray,
+    boxes_b: np.ndarray,
+) -> np.ndarray:
+    """Compute pairwise center-to-center Euclidean distance matrix."""
+    if len(boxes_a) == 0 or len(boxes_b) == 0:
+        return np.full((len(boxes_a), len(boxes_b)), 1e6, dtype=np.float32)
+    ca_x = (boxes_a[:, 0] + boxes_a[:, 2]) / 2
+    ca_y = (boxes_a[:, 1] + boxes_a[:, 3]) / 2
+    cb_x = (boxes_b[:, 0] + boxes_b[:, 2]) / 2
+    cb_y = (boxes_b[:, 1] + boxes_b[:, 3]) / 2
+    dx = ca_x[:, None] - cb_x[None, :]
+    dy = ca_y[:, None] - cb_y[None, :]
+    return np.sqrt(dx ** 2 + dy ** 2)
 
 class _RodTrack:
     """单根杆的跟踪轨迹"""
@@ -149,16 +172,16 @@ class _RodTrack:
 
 
 class RodTracker:
-    """杆专用 ByteTrack (IoU 匹配)"""
+    """杆专用 ByteTrack (center-distance 匹配，对快速运动更鲁棒)"""
 
     def __init__(
         self,
-        track_thresh: float = 0.5,
-        match_thresh: float = 0.3,
+        track_thresh: float = 0.3,
+        match_dist_thresh: float = 400.0,
         track_buffer: int = 30,
     ):
         self.track_thresh = track_thresh
-        self.match_thresh = match_thresh
+        self.match_dist_thresh = match_dist_thresh
         self.track_buffer = track_buffer
         self.tracks: list[_RodTrack] = []
         self.frame_id = 0
@@ -174,16 +197,16 @@ class RodTracker:
         for t in self.tracks:
             t.predict()
 
-        # IoU 匹配
+        # center-distance 匹配
         if len(rod_bboxes) > 0 and self.tracks:
             t_boxes = np.stack([t.bbox for t in self.tracks])
-            iou = compute_iou_matrix(t_boxes, rod_bboxes)
-            row_ind, col_ind = linear_sum_assignment(1 - iou)
+            dist = compute_center_dist_matrix(t_boxes, rod_bboxes)
+            row_ind, col_ind = linear_sum_assignment(dist)
 
             matched_t: set[int] = set()
             matched_d: set[int] = set()
             for r, c in zip(row_ind, col_ind):
-                if iou[r, c] >= self.match_thresh:
+                if dist[r, c] <= self.match_dist_thresh:
                     self.tracks[r].update(rod_bboxes[c], rod_confs[c], self.frame_id)
                     matched_t.add(r)
                     matched_d.add(c)
@@ -222,15 +245,15 @@ class PosePipeline:
     杆检测 + 人体姿态 + 行为识别 Pipeline
 
     流程:
-      frame → YOLO(检测杆) → 扩展bbox裁剪人区域 → RTMPose(人体姿态)
-            → RodTracker(IoU跟踪) → RodActionAnalyzer(检查整杆)
+      frame → YOLO(全帧检测杆) → ROI后过滤 → ByteTrack(跟踪)
+            → RTMPose(人体姿态,可跳帧) → RodActionAnalyzer(行为识别)
     """
 
     def __init__(
         self,
         det_model: str = "yolo12s-rod.pt",
         rtmpose_model: Optional[str] = None,
-        conf_threshold: float = 0.5,
+        conf_threshold: float = 0.3,
         device: str = "cpu",
         track_buffer: int = 30,
     ):
@@ -261,37 +284,34 @@ class PosePipeline:
             track_buffer=track_buffer,
         )
 
+        # ── 4. 姿态估计缓存（用于 RTMPose 跳帧）────────────────────────────
+        self._pose_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        # key: track_id, value: (person_keypoints, person_bbox)
+
     def process_frame(
         self,
         frame: np.ndarray,
         roi: Optional[tuple[int, int, int, int]] = None,
         imgsz: int = 640,
+        run_pose: bool = True,
     ) -> list[TrackedRod]:
         """
-        处理一帧: ROI裁剪 → YOLO检测 → 坐标还原 → 人体姿态 → 跟踪 → 行为识别
+        处理一帧: YOLO全帧检测 → ROI后过滤 → 跟踪 → 人体姿态(可选) → 行为识别
 
         Args:
             frame: 原始全分辨率帧
-            roi: (x, y, w, h) ROI区域，None则全帧检测
+            roi: (x, y, w, h) ROI区域，None则不做区域过滤
             imgsz: YOLO输入分辨率上限(默认640)
+            run_pose: 是否运行RTMPose姿态估计，False时复用缓存
 
         Returns:
             当前帧所有被跟踪的杆（含动作状态）
         """
         h_frame, w_frame = frame.shape[:2]
 
-        # ── ROI裁剪：先裁画面再送YOLO，大幅减少推理量 ────────────────────────
-        crop_x, crop_y = 0, 0
-        if roi:
-            rx, ry, rw, rh = roi
-            crop_x, crop_y = int(rx), int(ry)
-            yolo_frame = frame[ry:ry+rh, rx:rx+rw]
-        else:
-            yolo_frame = frame
-
-        # ── Step 1: YOLO 杆检测（仅在ROI区域）─────────────────────────────
+        # ── Step 1: YOLO 杆检测（全帧检测，保证竖直杆不丢失）─────────────
         det_results = self.detector.predict(
-            yolo_frame,
+            frame,
             conf=self.conf_threshold,
             verbose=False,
             device=self._yolo_device,
@@ -306,32 +326,27 @@ class PosePipeline:
         rod_boxes = result.boxes.xyxy.cpu().numpy()
         rod_confs = result.boxes.conf.cpu().numpy()
 
-        # ── 坐标还原：ROI坐标 → 原图坐标 ────────────────────────────────────
+        # ── ROI 后过滤：丢弃中心点在 ROI 之外的检测 ──────────────────────
         if roi:
-            rod_boxes[:, [0, 2]] += crop_x
-            rod_boxes[:, [1, 3]] += crop_y
+            rx, ry, rw, rh = roi
+            cx = (rod_boxes[:, 0] + rod_boxes[:, 2]) / 2
+            cy = (rod_boxes[:, 1] + rod_boxes[:, 3]) / 2
+            mask = (cx >= rx) & (cx <= rx + rw) & (cy >= ry) & (cy <= ry + rh)
+            rod_boxes = rod_boxes[mask]
+            rod_confs = rod_confs[mask]
 
         if len(rod_boxes) == 0:
             self.tracker.update(np.array([]), np.array([]))
             return []
 
-        # ── Step 2: 扩展杆 bbox → 人体区域 → RTMPose ────────────────────────
-        all_person_kpts: list[np.ndarray] = []
-        all_person_bboxes: list[np.ndarray] = []
-
-        for rod_box in rod_boxes:
-            person_bbox = self._expand_to_person(
-                rod_box, w_frame, h_frame
-            )
-            person_kpts = self.pose_estimator(frame, *person_bbox)
-            all_person_kpts.append(person_kpts)
-            all_person_bboxes.append(person_bbox)
-
-        # ── Step 3: ByteTrack 杆跟踪 ─────────────────────────────────────────
+        # ── Step 2: ByteTrack 杆跟踪（先跟踪获取 track_id）─────────────────
         active_tracks = self.tracker.update(rod_boxes, rod_confs)
 
-        # ── Step 4: 匹配跟踪轨迹与当前检测 → 行为识别 ───────────────────────
+        # ── Step 3: 匹配跟踪轨迹与当前检测 → 姿态估计 + 方向判断 ────────────
         tracked_rods: list[TrackedRod] = []
+        _empty_kpts = np.zeros((17, 3), dtype=np.float32)
+        _empty_bbox = np.array([0, 0, 0, 0], dtype=np.float32)
+
         for track in active_tracks:
             # 找到与当前轨迹 bbox 最近的检测
             best_idx = 0
@@ -345,8 +360,22 @@ class PosePipeline:
                     best_dist = d
                     best_idx = i
 
-            person_kpts = all_person_kpts[best_idx]
-            person_bbox = all_person_bboxes[best_idx]
+            # ── 方向判断（基于 YOLO 原始检测框，非 ByteTrack 平滑框）────────
+            orientation = classify_orientation(rod_boxes[best_idx])
+
+            # ── RTMPose 姿态估计（可跳帧，复用缓存）────────────────────────
+            if run_pose:
+                person_bbox = self._expand_to_person(track.bbox, w_frame, h_frame)
+                person_kpts = self.pose_estimator(frame, *person_bbox)
+                # 缓存本次结果
+                self._pose_cache[track.track_id] = (person_kpts.copy(), person_bbox.copy())
+            else:
+                # 复用缓存
+                if track.track_id in self._pose_cache:
+                    person_kpts, person_bbox = self._pose_cache[track.track_id]
+                else:
+                    person_kpts = _empty_kpts
+                    person_bbox = _empty_bbox
 
             # 行为识别
             action = track.action_analyzer.update(
@@ -360,6 +389,7 @@ class PosePipeline:
                 person_keypoints=person_kpts,
                 person_bbox=person_bbox,
                 action=action,
+                orientation=orientation,
             ))
 
         return tracked_rods
@@ -419,8 +449,9 @@ class PosePipeline:
         px1, py1, px2, py2 = map(int, rod.person_bbox)
         cv2.rectangle(frame, (px1, py1), (px2, py2), color, 1)
 
-        # ── 标签: ID + 动作状态 ──────────────────────────────────────────────
-        label = f"Rod#{rod.track_id} [{rod.action.value}]"
+        # ── 标签: ID + 方向 + 动作状态 ────────────────────────────────────
+        orient_short = "V" if rod.orientation == "vertical" else "H"
+        label = f"Rod#{rod.track_id}[{orient_short}] {rod.action.value}"
         font_scale = 0.6
         thickness = 2
         (tw, th), _ = cv2.getTextSize(

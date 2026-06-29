@@ -237,6 +237,7 @@ def print_rod_status(rods: list, frame_no: int, timestamp: float) -> None:
         
         print(f"\n[帧 {frame_no:05d} | {timestamp:.2f}s] "
               f"杆 ID:{rod.track_id}  conf={rod.confidence:.2f}  "
+              f"方向:{rod.orientation}  "
               f"{action_icon} 状态: {action_str}")
         
         # 杆 bbox
@@ -325,12 +326,12 @@ def parse_args() -> argparse.Namespace:
         help="RTMPose ONNX 模型路径 (默认自动下载)",
     )
     parser.add_argument(
-        "--conf", type=float, default=0.5,
-        help="检测置信度阈值 (默认: 0.5)",
+        "--conf", type=float, default=0.3,
+        help="检测置信度阈值 (默认: 0.3)",
     )
     parser.add_argument(
-        "--no-roi", action="store_true",
-        help="跳过 ROI 选择，全帧检测",
+        "--draw-roi", action="store_true",
+        help="启用手动绘制 ROI 区域（默认使用预设 ROI）",
     )
     parser.add_argument(
         "--roi", type=int, nargs=4, default=[556, 355, 1635, 1119],
@@ -352,6 +353,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip-frames", type=int, default=5,
         help="每 N 帧检测一次，中间帧跳过 (默认: 5)",
+    )
+    parser.add_argument(
+        "--pose-skip-frames", type=int, default=3,
+        help="RTMPose 姿态估计每 N 次检测执行一次 (默认: 3)",
     )
     return parser.parse_args()
 
@@ -439,18 +444,23 @@ def run(args: argparse.Namespace) -> None:
     pos_y = (screen_h - init_h) // 2
     cv2.moveWindow(window_name, pos_x, pos_y)
 
-    # ── ROI 选择（在同一个窗口上）──────────────────────────────────────────
+    # ── ROI 配置（默认使用预设值，--draw-roi 才手动绘制）───────────────────
     default_roi = tuple(args.roi)  # 默认: (556, 355, 1635, 1119)
     roi: Optional[tuple[int, int, int, int]] = default_roi
-    print(f"[INFO] 默认ROI: x={default_roi[0]}, y={default_roi[1]}, w={default_roi[2]}, h={default_roi[3]}")
 
-    if not args.no_roi:
+    if args.draw_roi:
+        # 用户手动绘制 ROI
+        print(f"[INFO] --draw-roi 已启用，等待用户绘制识别区域...")
         selected_roi = select_roi(first_frame, width, height, window_name)
         if selected_roi is not None:
             roi = selected_roi
-            print("[INFO] 已使用用户选择的ROI")
+            print("[INFO] 已使用用户绘制的ROI")
         else:
-            print(f"[INFO] 未选择ROI，使用默认值: {default_roi}")
+            print(f"[INFO] 未绘制ROI，使用默认值: {default_roi}")
+    else:
+        # 默认使用预设 ROI
+        print(f"[INFO] 使用预设ROI: x={default_roi[0]}, y={default_roi[1]}, w={default_roi[2]}, h={default_roi[3]}")
+        print(f"[INFO] 如需手动绘制，请使用 --draw-roi 参数")
 
     # ── 回到视频开头 ──────────────────────────────────────────────────────────
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -474,11 +484,14 @@ def run(args: argparse.Namespace) -> None:
     t_prev = time.time()
     inspection_events = []  # 记录检查整杆事件
     skip_frames = args.skip_frames
+    pose_skip_frames = args.pose_skip_frames
     rods = []  # 上一次检测结果
+    detect_count = 0  # 检测计数器（用于 RTMPose 跳帧）
 
     print("\n[INFO] 开始检测")
     print(f"  操作: 鼠标滚轮=缩放 | 拖拽窗口边缘=调整大小 | p=暂停 | q/Esc=退出")
-    print(f"  跳帧: 每 {skip_frames} 帧检测一次")
+    print(f"  YOLO跳帧: 每 {skip_frames} 帧检测一次")
+    print(f"  RTMPose跳帧: 每 {pose_skip_frames} 次YOLO检测执行一次")
     print("=" * 60)
 
     try:
@@ -490,9 +503,14 @@ def run(args: argparse.Namespace) -> None:
                     break
                 frame_no += 1
 
-            # ── Pipeline: 杆检测 → 人体姿态 → 跟踪 → 行为识别 ────────────────
+            # ── Pipeline: 杆检测 → 人体姿态(可跳帧) → 跟踪 → 行为识别 ──────
             if frame_no % skip_frames == 1 or paused:
-                rods = pipeline.process_frame(frame, roi=roi, imgsz=args.imgsz)
+                detect_count += 1
+                # RTMPose 每 pose_skip_frames 次检测运行一次
+                run_pose = (detect_count % pose_skip_frames == 1)
+                rods = pipeline.process_frame(
+                    frame, roi=roi, imgsz=args.imgsz, run_pose=run_pose
+                )
 
             # ── 绘制结果 ─────────────────────────────────────────────────────
             PosePipeline.draw_results(frame, rods, roi=roi)

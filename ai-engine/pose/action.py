@@ -36,14 +36,14 @@ class RodActionAnalyzer:
 
     def __init__(
         self,
-        lift_thresh: float = 80.0,
+        lift_thresh: float = 20.0,
         flip_ratio_thresh: float = 0.3,
         pose_conf_thresh: float = 0.3,
         proximity_thresh: float = 200.0,
     ):
         """
         Args:
-            lift_thresh:         杆 Y 轴上移像素阈值（超过视为拿起）
+            lift_thresh:         杆 Y 轴上移像素阈值（超过视为拿起，越小越敏感）
             flip_ratio_thresh:   宽高比变化阈值（超过视为垂直翻转）
             pose_conf_thresh:    关键点置信度阈值
             proximity_thresh:    手与杆的最大邻近距离（像素）
