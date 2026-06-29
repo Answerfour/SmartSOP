@@ -13,6 +13,7 @@ YOLO 杆检测 → 扩展人区域 → RTMPose 人体姿态估计 → ByteTrack 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import cv2
@@ -21,6 +22,7 @@ from ultralytics import YOLO
 
 from .rtmpose import RTMPose
 from .action import RodAction, RodActionAnalyzer
+from .safety import SafetyDetector, SafetyResult
 
 # ── COCO 人体骨骼连接对 ──────────────────────────────────────────────────────
 SKELETON_PAIRS = [
@@ -228,8 +230,9 @@ class PosePipeline:
 
     def __init__(
         self,
-        det_model: str = "yolo12s-rod.pt",
+        det_model: str = str(Path(__file__).resolve().parent.parent.parent / "models" / "detection" / "yolo12s-rod.pt"),
         rtmpose_model: Optional[str] = None,
+        safety_model: Optional[str] = None,
         conf_threshold: float = 0.3,
         device: str = "cpu",
         track_buffer: int = 30,
@@ -254,14 +257,22 @@ class PosePipeline:
         self.pose_estimator = RTMPose(model_path=rtmpose_model)
         print("[Pipeline] RTMPose 已加载")
 
-        # ── 3. ByteTrack 杆跟踪 ──────────────────────────────────────────────
+        # ── 3. 劳保检测器（可选）──────────────────────────────────────────────
+        self.safety_detector: Optional[SafetyDetector] = None
+        if safety_model is not None:
+            self.safety_detector = SafetyDetector(
+                model_path=safety_model,
+                device=device,
+            )
+
+        # ── 4. ByteTrack 杆跟踪 ──────────────────────────────────────────────
         print("[Pipeline] 跟踪器: ByteTrack (IoU-based, 杆专用)")
         self.tracker = RodTracker(
             track_thresh=conf_threshold,
             track_buffer=track_buffer,
         )
 
-        # ── 4. 姿态估计缓存（用于 RTMPose 跳帧）────────────────────────────
+        # ── 5. 姿态估计缓存（用于 RTMPose 跳帧）────────────────────────────
         self._pose_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         # key: track_id, value: (person_keypoints, person_bbox)
 
@@ -376,6 +387,21 @@ class PosePipeline:
             ))
 
         return tracked_rods
+
+    def check_safety(
+        self,
+        frame: np.ndarray,
+        imgsz: int = 640,
+    ) -> Optional[SafetyResult]:
+        """
+        执行劳保检查（如果已加载 safety 模型）。
+
+        Returns:
+            SafetyResult 或 None（未加载 safety 模型时）
+        """
+        if self.safety_detector is None:
+            return None
+        return self.safety_detector.detect(frame, imgsz=imgsz)
 
     # ── 工具方法 ──────────────────────────────────────────────────────────────
 

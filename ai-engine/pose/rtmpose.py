@@ -42,7 +42,7 @@ except Exception:
     pass
 
 # ── 默认模型存放目录 ─────────────────────────────────────────────────────────
-_MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+_MODELS_DIR = Path(__file__).resolve().parent.parent.parent / "models" / "pose"
 _DEFAULT_MODEL_NAME = "rtmpose-m_simcc_256x192.onnx"
 
 # ── 模型下载源（按优先级排列）────────────────────────────────────────────────

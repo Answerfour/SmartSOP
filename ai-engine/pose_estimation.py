@@ -28,7 +28,7 @@ import cv2
 import numpy as np
 import torch
 
-from pose import PosePipeline, RTMPose, RodAction
+from pose import PosePipeline, RTMPose, RodAction, SafetyDetector, SafetyStatus
 
 # ─── 默认路径 ─────────────────────────────────────────────────────────────────
 DEFAULT_VIDEO = (
@@ -39,8 +39,11 @@ DEFAULT_VIDEO = (
     / "12号检修工作台_小部件检修线_20260624100634_20260624104153_323199-00.15.51.707-00.21.59.756-step3-00.03.04.288-00.03.19.993-rob2.mp4"
 )
 
-# 默认 YOLO 杆检测模型（位于项目根目录）
-DEFAULT_DET_MODEL = str(Path(__file__).resolve().parent.parent / "yolo12s-rod.pt")
+# 默认 YOLO 杆检测模型
+DEFAULT_DET_MODEL = str(Path(__file__).resolve().parent.parent / "models" / "detection" / "yolo12s-rod.pt")
+
+# 默认 YOLO 劳保检测模型
+DEFAULT_SAFETY_MODEL = str(Path(__file__).resolve().parent.parent / "models" / "detection" / "yolo12s-safety.pt")
 
 # ─── 颜色 ─────────────────────────────────────────────────────────────────────
 COLOR_ROI = (0, 255, 255)
@@ -326,6 +329,14 @@ def parse_args() -> argparse.Namespace:
         help="RTMPose ONNX 模型路径 (默认自动下载)",
     )
     parser.add_argument(
+        "--safety-model", type=str, default=DEFAULT_SAFETY_MODEL,
+        help=f"YOLO 劳保检测模型 (默认: {DEFAULT_SAFETY_MODEL})",
+    )
+    parser.add_argument(
+        "--no-safety", action="store_true",
+        help="禁用劳保检查功能",
+    )
+    parser.add_argument(
         "--conf", type=float, default=0.3,
         help="检测置信度阈值 (默认: 0.3)",
     )
@@ -390,6 +401,7 @@ def run(args: argparse.Namespace) -> None:
     pipeline = PosePipeline(
         det_model=args.det_model,
         rtmpose_model=args.rtmpose_model,
+        safety_model=None if args.no_safety else args.safety_model,
         conf_threshold=args.conf,
         device=device,
         track_buffer=args.track_buffer,
@@ -487,6 +499,7 @@ def run(args: argparse.Namespace) -> None:
     pose_skip_frames = args.pose_skip_frames
     rods = []  # 上一次检测结果
     detect_count = 0  # 检测计数器（用于 RTMPose 跳帧）
+    safety_result = None  # 劳保检查结果
 
     print("\n[INFO] 开始检测")
     print(f"  操作: 鼠标滚轮=缩放 | 拖拽窗口边缘=调整大小 | p=暂停 | q/Esc=退出")
@@ -512,8 +525,15 @@ def run(args: argparse.Namespace) -> None:
                     frame, roi=roi, imgsz=args.imgsz, run_pose=run_pose
                 )
 
+                # ── 劳保检查 ────────────────────────────────────────────────
+                safety_result = pipeline.check_safety(frame, imgsz=args.imgsz)
+
             # ── 绘制结果 ─────────────────────────────────────────────────────
             PosePipeline.draw_results(frame, rods, roi=roi)
+
+            # 绘制劳保检查结果
+            if safety_result is not None:
+                SafetyDetector.draw_results(frame, safety_result)
 
             # ── 终端输出杆状态（每 30 帧）────────────────────────────────────
             if frame_no % skip_frames == 1 and rods:
@@ -564,7 +584,21 @@ def run(args: argparse.Namespace) -> None:
         cap.release()
         cv2.destroyAllWindows()
         
-        # ── 输出检查整杆事件汇总 ─────────────────────────────────────────────
+        # ── 输出汇总 ──────────────────────────────────────────────────────
+        # 劳保检查结果
+        if pipeline.safety_detector is not None:
+            safety_status = pipeline.safety_detector.status
+            print(f"\n{'=' * 60}")
+            print(f"  劳保检查 (S0: SAFETY_CHECK): {safety_status.value}")
+            print(f"{'=' * 60}")
+            if pipeline.safety_detector.is_passed:
+                print(f"  ✓ 所有劳保用品已确认穿戴")
+            else:
+                missing = pipeline.safety_detector._confirmed_items
+                print(f"  ✗ 未完全通过，已确认项: {missing}")
+            print(f"{'=' * 60}\n")
+
+        # 检查整杆事件
         if inspection_events:
             print(f"\n{'=' * 60}")
             print(f"  检测到 {len(inspection_events)} 次「检查整杆」事件:")
