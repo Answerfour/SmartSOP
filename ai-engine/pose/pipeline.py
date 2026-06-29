@@ -17,7 +17,6 @@ from typing import Optional
 
 import cv2
 import numpy as np
-from scipy.optimize import linear_sum_assignment
 from ultralytics import YOLO
 
 from .rtmpose import RTMPose
@@ -43,8 +42,6 @@ TRACK_COLORS = [
 # ── 动作状态颜色 ─────────────────────────────────────────────────────────────
 ACTION_COLORS = {
     RodAction.IDLE:                (180, 180, 180),
-    RodAction.LIFTED:              (0, 200, 255),
-    RodAction.INSPECTING:          (0, 165, 255),
     RodAction.INSPECTION_COMPLETE: (0, 255, 0),
 }
 
@@ -98,21 +95,6 @@ def compute_iou_matrix(
 # ═══════════════════════════════════════════════════════════════════════════════
 # ByteTrack (center-distance based for rod, robust to fast motion)
 # ═══════════════════════════════════════════════════════════════════════════════
-
-def compute_center_dist_matrix(
-    boxes_a: np.ndarray,
-    boxes_b: np.ndarray,
-) -> np.ndarray:
-    """Compute pairwise center-to-center Euclidean distance matrix."""
-    if len(boxes_a) == 0 or len(boxes_b) == 0:
-        return np.full((len(boxes_a), len(boxes_b)), 1e6, dtype=np.float32)
-    ca_x = (boxes_a[:, 0] + boxes_a[:, 2]) / 2
-    ca_y = (boxes_a[:, 1] + boxes_a[:, 3]) / 2
-    cb_x = (boxes_b[:, 0] + boxes_b[:, 2]) / 2
-    cb_y = (boxes_b[:, 1] + boxes_b[:, 3]) / 2
-    dx = ca_x[:, None] - cb_x[None, :]
-    dy = ca_y[:, None] - cb_y[None, :]
-    return np.sqrt(dx ** 2 + dy ** 2)
 
 class _RodTrack:
     """单根杆的跟踪轨迹"""
@@ -172,7 +154,15 @@ class _RodTrack:
 
 
 class RodTracker:
-    """杆专用 ByteTrack (center-distance 匹配，对快速运动更鲁棒)"""
+    """
+    单杆专用跟踪器
+    ─────────────
+    针对「视频中永远只有一个杆」的场景优化：
+    - 所有检测都用同一个 track_id = 1
+    - 状态机 (action_analyzer) 跨帧持久化，永不重置
+    """
+
+    FIXED_TRACK_ID = 1
 
     def __init__(
         self,
@@ -183,8 +173,12 @@ class RodTracker:
         self.track_thresh = track_thresh
         self.match_dist_thresh = match_dist_thresh
         self.track_buffer = track_buffer
-        self.tracks: list[_RodTrack] = []
         self.frame_id = 0
+
+        # 单杆场景：只维护一个 track
+        self._track: _RodTrack | None = None
+        # 状态机跨 track 持久化
+        self._persistent_action = RodActionAnalyzer()
 
     def update(
         self,
@@ -193,47 +187,30 @@ class RodTracker:
     ) -> list[_RodTrack]:
         self.frame_id += 1
 
-        # 预测
-        for t in self.tracks:
-            t.predict()
+        # 无检测
+        if len(rod_bboxes) == 0:
+            if self._track is not None:
+                self._track.mark_lost(self.track_buffer)
+                if self._track.state == "removed":
+                    self._track = None
+            return []
 
-        # center-distance 匹配
-        if len(rod_bboxes) > 0 and self.tracks:
-            t_boxes = np.stack([t.bbox for t in self.tracks])
-            dist = compute_center_dist_matrix(t_boxes, rod_bboxes)
-            row_ind, col_ind = linear_sum_assignment(dist)
+        # 有检测
+        bbox = rod_bboxes[0]
+        conf = rod_confs[0]
 
-            matched_t: set[int] = set()
-            matched_d: set[int] = set()
-            for r, c in zip(row_ind, col_ind):
-                if dist[r, c] <= self.match_dist_thresh:
-                    self.tracks[r].update(rod_bboxes[c], rod_confs[c], self.frame_id)
-                    matched_t.add(r)
-                    matched_d.add(c)
+        if self._track is None:
+            # 首次检测 → 创建 track，复用持久化状态机
+            self._track = _RodTrack(bbox, conf, self.frame_id)
+            self._track.track_id = self.FIXED_TRACK_ID
+            self._track.action_analyzer = self._persistent_action
         else:
-            matched_t = set()
-            matched_d = set()
+            # 已有 track → 更新
+            self._track.update(bbox, conf, self.frame_id)
 
-        # 未匹配轨迹
-        for i, t in enumerate(self.tracks):
-            if i not in matched_t:
-                t.mark_lost(self.track_buffer)
-
-        # 新检测 → 新轨迹
-        for j in range(len(rod_bboxes)):
-            if j not in matched_d:
-                if rod_confs[j] >= self.track_thresh:
-                    new_track = _RodTrack(
-                        rod_bboxes[j], rod_confs[j], self.frame_id
-                    )
-                    new_track.state = "tracked"
-                    new_track.hit_streak = 1
-                    self.tracks.append(new_track)
-
-        # 清理
-        self.tracks = [t for t in self.tracks if t.state != "removed"]
-
-        return [t for t in self.tracks if t.state == "tracked"]
+        if self._track.state == "tracked":
+            return [self._track]
+        return []
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -325,6 +302,12 @@ class PosePipeline:
 
         rod_boxes = result.boxes.xyxy.cpu().numpy()
         rod_confs = result.boxes.conf.cpu().numpy()
+
+        # ── 只保留置信度最高的一个检测（视频中永远只有一个杆）───────────────────
+        if len(rod_boxes) > 1:
+            best_idx = np.argmax(rod_confs)
+            rod_boxes = rod_boxes[best_idx:best_idx+1]
+            rod_confs = rod_confs[best_idx:best_idx+1]
 
         # ── ROI 后过滤：丢弃中心点在 ROI 之外的检测 ──────────────────────
         if roi:
