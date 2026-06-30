@@ -78,3 +78,36 @@ class SafetyDetector:
                 })
 
         return detections
+
+    def detect_batch(
+        self,
+        frames: list[np.ndarray],
+        imgsz: int = 640,
+    ) -> list[list[dict]]:
+        """批量检测多帧 PPE（单次 GPU 推理）"""
+        if not frames:
+            return []
+        results = self.model.predict(
+            frames,
+            conf=self.conf_threshold,
+            verbose=False,
+            device=self._yolo_device,
+            imgsz=imgsz,
+        )
+        all_dets: list[list[dict]] = []
+        for result in results:
+            dets: list[dict] = []
+            if result.boxes is not None and len(result.boxes) > 0:
+                boxes = result.boxes.xyxy.cpu().numpy()
+                confs = result.boxes.conf.cpu().numpy()
+                classes = result.boxes.cls.cpu().numpy().astype(int)
+                for i in range(len(boxes)):
+                    cls_id = int(classes[i])
+                    dets.append({
+                        "class_id": cls_id,
+                        "class_name": config.PPE_NAMES.get(cls_id, f"class_{cls_id}"),
+                        "bbox": boxes[i].tolist(),
+                        "conf": float(confs[i]),
+                    })
+            all_dets.append(dets)
+        return all_dets

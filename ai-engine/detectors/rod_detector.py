@@ -90,3 +90,40 @@ class RodDetector:
             confs = confs[mask]
 
         return boxes, confs
+
+    def detect_batch(
+        self,
+        frames: list[np.ndarray],
+        roi: Optional[tuple[int, int, int, int]] = None,
+        imgsz: int = 640,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """批量检测多帧杆目标（单次 GPU 推理）"""
+        if not frames:
+            return []
+        results = self.model.predict(
+            frames,
+            conf=self.conf_threshold,
+            verbose=False,
+            device=self._yolo_device,
+            imgsz=imgsz,
+        )
+        all_results: list[tuple[np.ndarray, np.ndarray]] = []
+        for result in results:
+            if result.boxes is None or len(result.boxes) == 0:
+                all_results.append((np.array([]), np.array([])))
+                continue
+            boxes = result.boxes.xyxy.cpu().numpy()
+            confs = result.boxes.conf.cpu().numpy()
+            if len(boxes) > 1:
+                best_idx = np.argmax(confs)
+                boxes = boxes[best_idx:best_idx + 1]
+                confs = confs[best_idx:best_idx + 1]
+            if roi:
+                rx, ry, rw, rh = roi
+                cx = (boxes[:, 0] + boxes[:, 2]) / 2
+                cy = (boxes[:, 1] + boxes[:, 3]) / 2
+                mask = (cx >= rx) & (cx <= rx + rw) & (cy >= ry) & (cy <= ry + rh)
+                boxes = boxes[mask]
+                confs = confs[mask]
+            all_results.append((boxes, confs))
+        return all_results

@@ -160,9 +160,9 @@ def draw_safety_overlay(
             status_text = "SAFETY CHECK PASSED"
             status_color = (0, 255, 0)
         else:
-            confirmed_names = " ".join(PPE_NAMES.get(cid, str(cid)) for cid in safety_status["confirmed_items"])
-            missing_names = " ".join(PPE_NAMES.get(cid, str(cid)) for cid in safety_status["missing_items"])
-            status_text = f"SAFETY: OK=[{confirmed_names}]  MISSING=[{missing_names}]"
+            consec = safety_status.get("consecutive_frames", 0)
+            min_ppe = safety_status.get("min_ppe_count", 2)
+            status_text = f"SAFETY: checking... (frames={consec}, need {min_ppe} PPE)"
             status_color = (0, 165, 255)
 
         cv2.putText(frame, status_text, (10, bar_y + 28),

@@ -29,3 +29,13 @@ scoring:
 
   # 各步骤评分（预留，后续根据考评卡配置填充）
   steps: {}
+
+server:
+  host: "0.0.0.0"
+  port: 8000
+  db_path: "storage/data/smartsop.db"
+
+webrtc:
+  enabled: false
+  port_range_start: 10000
+  port_range_end: 10100
