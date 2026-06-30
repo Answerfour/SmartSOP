@@ -5,16 +5,20 @@ SmartSOP Backend
 """
 
 from .state_machine import SOPState, SOPStateMachine
-from .events import SafetyEvent, RodMotionEvent, EventBus
+from .events import SafetyEvent, RodMotionEvent, EventBus, SOPDetectionEvent, HandInteractionEvent
 from .rules import RulesEngine
 from .config import Settings
+from .reports import ReportGenerator
 
 __all__ = [
     "SOPState",
     "SOPStateMachine",
     "SafetyEvent",
     "RodMotionEvent",
+    "SOPDetectionEvent",
+    "HandInteractionEvent",
     "EventBus",
     "RulesEngine",
     "Settings",
+    "ReportGenerator",
 ]

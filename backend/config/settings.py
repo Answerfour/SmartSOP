@@ -19,9 +19,28 @@ _DEFAULT_RULES_PATH = Path(__file__).resolve().parent / "rules.yaml"
 @dataclass
 class SOPConfig:
     """SOP 相关配置"""
-    required_ppe_items: list[int] = field(default_factory=lambda: [0, 1, 2, 3])
+    # S0: 劳保检查
+    min_ppe_count: int = 2
     safety_confirm_frames: int = 3
+
+    # S1: 拆卸杠杆
+    lever_rod_separation_thresh: float = 100.0
+    lever_confirm_frames: int = 5
+
+    # S2: 清洁球头
+    hand_detergent_dist_thresh: float = 50.0
+    clean_confirm_frames: int = 5
+
+    # S3: 检查整杆
     rod_lift_threshold: float = 10.0
+    rod_confirm_frames: int = 3
+
+
+@dataclass
+class ReportsConfig:
+    """报告输出配置"""
+    output_dir: str = "storage/reports"
+    format: str = "json"
 
 
 @dataclass
@@ -39,6 +58,7 @@ class Settings:
     从 backend/config/rules.yaml 加载，也可手动构造。
     """
     sop: SOPConfig = field(default_factory=SOPConfig)
+    reports: ReportsConfig = field(default_factory=ReportsConfig)
     scoring: ScoringConfig = field(default_factory=ScoringConfig)
 
     @classmethod
@@ -52,13 +72,23 @@ class Settings:
             data = yaml.safe_load(f) or {}
 
         sop_data = data.get("sop", {})
+        reports_data = data.get("reports", {})
         scoring_data = data.get("scoring", {})
 
         return cls(
             sop=SOPConfig(
-                required_ppe_items=sop_data.get("required_ppe_items", [0, 1, 2, 3]),
+                min_ppe_count=sop_data.get("min_ppe_count", 2),
                 safety_confirm_frames=sop_data.get("safety_confirm_frames", 3),
+                lever_rod_separation_thresh=sop_data.get("lever_rod_separation_thresh", 100.0),
+                lever_confirm_frames=sop_data.get("lever_confirm_frames", 5),
+                hand_detergent_dist_thresh=sop_data.get("hand_detergent_dist_thresh", 50.0),
+                clean_confirm_frames=sop_data.get("clean_confirm_frames", 5),
                 rod_lift_threshold=sop_data.get("rod_lift_threshold", 10.0),
+                rod_confirm_frames=sop_data.get("rod_confirm_frames", 3),
+            ),
+            reports=ReportsConfig(
+                output_dir=reports_data.get("output_dir", "storage/reports"),
+                format=reports_data.get("format", "json"),
             ),
             scoring=ScoringConfig(
                 total_score=scoring_data.get("total_score", 100),

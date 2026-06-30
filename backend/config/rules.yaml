@@ -3,15 +3,25 @@
 # 所有状态机参数和评分规则集中配置，不得在代码中写死。
 
 sop:
-  # S0: 劳保检查 — 必需检测的 PPE 类别 ID
-  # 0=safety_hat, 1=work_clothes, 2=safety_shoes, 3=glove
-  required_ppe_items: [0, 1, 2, 3]
-
-  # S0: 连续确认帧数（所有必需 PPE 在连续 N 帧中被检测到 → 通过）
+  # S0: 劳保检查
+  min_ppe_count: 2              # 最低劳保数量（2+件即可）
   safety_confirm_frames: 3
 
-  # S3: 杆 Y 轴上移像素阈值（超过此值视为已抬起检查）
+  # S1: 拆卸杠杆
+  lever_rod_separation_thresh: 100.0  # 杠杆与杆中心距离像素阈值
+  lever_confirm_frames: 5
+
+  # S2: 清洁球头
+  hand_detergent_dist_thresh: 100.0    # 手部关键点与清洁剂bbox距离阈值 (2560x1440分辨率)
+  clean_confirm_frames: 5
+
+  # S3: 检查整杆
   rod_lift_threshold: 10.0
+  rod_confirm_frames: 3
+
+reports:
+  output_dir: "storage/reports"
+  format: "json"
 
 scoring:
   # 总分

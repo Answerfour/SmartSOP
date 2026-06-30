@@ -28,3 +28,25 @@ class RodMotionEvent:
     delta_cy: float  # Y 中心位移（负值=上移）
     orientation_changed: bool
     person_keypoints: list | None = None  # (17, 3) 关键点列表
+
+
+@dataclass
+class SOPDetectionEvent:
+    """SOP 目标检测事件（S1/S3 触发）"""
+    frame_id: int
+    timestamp: float = 0.0
+    detections: list[dict] = field(default_factory=list)
+    # 每个 dict: {class_id, class_name, bbox, conf}
+
+
+@dataclass
+class HandInteractionEvent:
+    """手部-物体交互事件（S2 触发：手与清洁剂交互）"""
+    frame_id: int
+    timestamp: float = 0.0
+    hand_keypoints: list = field(default_factory=list)
+    # 手腕关键点坐标 [[x, y, conf], ...]
+    target_bbox: list = field(default_factory=list)
+    # 目标物体 bbox [x1, y1, x2, y2]
+    distance: float = float("inf")
+    # 手部到目标的最短距离（像素）

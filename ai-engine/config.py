@@ -15,11 +15,16 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _MODELS_DIR = PROJECT_ROOT / "models"
 DEFAULT_ROD_MODEL = str(_MODELS_DIR / "detection" / "yolo12s-rod.pt")
 DEFAULT_SAFETY_MODEL = str(_MODELS_DIR / "detection" / "yolo12s-safety.pt")
+DEFAULT_SOP_MODEL = str(_MODELS_DIR / "detection" / "yolo12s-sop.pt")
 DEFAULT_POSE_MODEL_DIR = _MODELS_DIR / "pose"
 
 # ── Detection ─────────────────────────────────────────────────────────────────
 DEFAULT_CONF_THRESHOLD = 0.3
 DEFAULT_SAFETY_CONF_THRESHOLD = 0.4
+DEFAULT_SOP_CONF_THRESHOLD = 0.3
+
+# ── Hand-Object Interaction ──────────────────────────────────────────────────
+HAND_INTERACTION_DIST_THRESH = 50.0  # pixels
 
 # ── ROI ───────────────────────────────────────────────────────────────────────
 DEFAULT_ROI = (556, 355, 1635, 1119)  # (x, y, w, h)

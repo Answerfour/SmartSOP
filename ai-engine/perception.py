@@ -15,7 +15,7 @@ from typing import Optional
 import numpy as np
 
 import config
-from detectors import RodDetector, SafetyDetector
+from detectors import RodDetector, SafetyDetector, SOPDetector
 from pose import RTMPose
 from tracking import RodTracker
 
@@ -33,6 +33,8 @@ class PerceptionResult:
     person_keypoints: dict = field(default_factory=dict)
     # {track_id: (17,3) ndarray}
     safety_detections: list[dict] = field(default_factory=list)
+    # [{class_id, class_name, bbox, conf}]
+    sop_detections: list[dict] = field(default_factory=list)
     # [{class_id, class_name, bbox, conf}]
 
 
@@ -65,6 +67,11 @@ def _expand_to_person(
     y2 = min(frame_h, cy + size / 2)
 
     return np.array([x1, y1, x2, y2], dtype=np.float32)
+
+
+def _find_detections_by_name(detections: list[dict], name: str) -> list[dict]:
+    """从检测列表中筛选指定类别名的检测"""
+    return [d for d in detections if d["class_name"] == name]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -205,3 +212,149 @@ class PerceptionPipeline:
         if self.safety_detector is None:
             return []
         return self.safety_detector.detect(frame, imgsz=imgsz)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SOP 感知 Pipeline (双模型: safety + sop)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class SOPPerceptionPipeline:
+    """
+    SOP 状态检测感知 Pipeline（编排层）
+
+    使用双模型架构：
+      - yolo12s-safety.pt → PPE 劳保检测 (S0)
+      - yolo12s-sop.pt    → lever/rod/detergent 检测 (S1-S3)
+      - RTMPose           → 人体关键点 (S2 手-清洁剂交互)
+      - RodTracker        → 杆跟踪 (S3)
+
+    流程:
+      frame → SafetyDetector → SOPDetector → RodTracker → RTMPose → PerceptionResult
+    """
+
+    def __init__(
+        self,
+        safety_model: str = config.DEFAULT_SAFETY_MODEL,
+        sop_model: str = config.DEFAULT_SOP_MODEL,
+        rtmpose_model: Optional[str] = None,
+        conf_threshold: float = config.DEFAULT_CONF_THRESHOLD,
+        sop_conf_threshold: float = config.DEFAULT_SOP_CONF_THRESHOLD,
+        device: str = "cpu",
+        track_buffer: int = config.DEFAULT_TRACK_BUFFER,
+    ):
+        self.conf_threshold = conf_threshold
+        self.device = device
+
+        # ── 1. 劳保检测器 (yolo12s-safety.pt) ──────────────────────────────
+        print(f"[SOPPerception] 加载 Safety 模型: {safety_model}")
+        self.safety_detector = SafetyDetector(
+            model_path=safety_model,
+            device=device,
+        )
+
+        # ── 2. SOP 检测器 (yolo12s-sop.pt) ────────────────────────────────
+        print(f"[SOPPerception] 加载 SOP 模型: {sop_model}")
+        self.sop_detector = SOPDetector(
+            model_path=sop_model,
+            conf_threshold=sop_conf_threshold,
+            device=device,
+        )
+
+        # ── 3. RTMPose 人体姿态 ────────────────────────────────────────────
+        self.pose_estimator: Optional[RTMPose] = None
+        print("[SOPPerception] 加载 RTMPose...")
+        try:
+            self.pose_estimator = RTMPose(model_path=rtmpose_model)
+            print("[SOPPerception] RTMPose 已加载")
+        except Exception as e:
+            print(f"[SOPPerception] RTMPose 加载失败: {e}")
+
+        # ── 4. ByteTrack 杆跟踪 ────────────────────────────────────────────
+        print("[SOPPerception] 跟踪器: ByteTrack (单杆专用)")
+        self.tracker = RodTracker(
+            track_thresh=conf_threshold,
+            track_buffer=track_buffer,
+        )
+
+        # ── 5. 姿态估计缓存 ───────────────────────────────────────────────
+        self._pose_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+    def process_frame(
+        self,
+        frame: np.ndarray,
+        roi: Optional[tuple[int, int, int, int]] = None,
+        imgsz: int = 640,
+        run_pose: bool = True,
+    ) -> PerceptionResult:
+        """处理一帧，输出结构化感知数据。"""
+        h_frame, w_frame = frame.shape[:2]
+        result = PerceptionResult(frame_id=self.tracker.frame_id + 1)
+
+        # ── Step 1: Safety 劳保检测 (S0) ──────────────────────────────────
+        result.safety_detections = self.safety_detector.detect(frame, imgsz=imgsz)
+
+        # ── Step 2: SOP 检测 (S1-S3) ──────────────────────────────────────
+        result.sop_detections = self.sop_detector.detect(frame, roi=roi, imgsz=imgsz)
+
+        # ── Step 3: 从 SOP 检测中提取 rod 并跟踪 ──────────────────────────
+        rod_dets = _find_detections_by_name(result.sop_detections, "rod")
+        detergent_dets = _find_detections_by_name(result.sop_detections, "detergent")
+
+        if len(rod_dets) == 0:
+            self.tracker.update(np.array([]), np.array([]))
+
+            # ── S2 支持: 即使 rod 不可见，若检测到 detergent 也运行 RTMPose ──
+            if detergent_dets and run_pose and self.pose_estimator is not None:
+                det_bbox = detergent_dets[0]["bbox"]
+                # 以 detergent 为中心扩展出人体区域
+                cx = (det_bbox[0] + det_bbox[2]) / 2
+                cy = (det_bbox[1] + det_bbox[3]) / 2
+                det_w = det_bbox[2] - det_bbox[0]
+                det_h = det_bbox[3] - det_bbox[1]
+                size = max(det_w, det_h) * config.PERSON_EXPAND_RATIO * 1.5
+                x1 = max(0, cx - size / 2)
+                y1 = max(0, cy - size / 2)
+                x2 = min(w_frame, cx + size / 2)
+                y2 = min(h_frame, cy + size / 2)
+                person_bbox = np.array([x1, y1, x2, y2], dtype=np.float32)
+                person_kpts = self.pose_estimator(frame, *person_bbox)
+                # 用虚拟 track_id=-1 存储，供 S2 距离计算使用
+                result.person_keypoints[-1] = person_kpts
+
+            return result
+
+        rod_boxes = np.array([d["bbox"] for d in rod_dets], dtype=np.float32)
+        rod_confs = np.array([d["conf"] for d in rod_dets], dtype=np.float32)
+
+        if len(rod_boxes) > 1:
+            best_idx = np.argmax(rod_confs)
+            rod_boxes = rod_boxes[best_idx:best_idx + 1]
+            rod_confs = rod_confs[best_idx:best_idx + 1]
+
+        active_tracks = self.tracker.update(rod_boxes, rod_confs)
+
+        # ── Step 4: 姿态估计 ─────────────────────────────────────────────
+        _empty_kpts = np.zeros((17, 3), dtype=np.float32)
+
+        for track in active_tracks:
+            orientation = classify_orientation(track.bbox)
+
+            if run_pose and self.pose_estimator is not None:
+                person_bbox = _expand_to_person(track.bbox, w_frame, h_frame)
+                person_kpts = self.pose_estimator(frame, *person_bbox)
+                self._pose_cache[track.track_id] = (person_kpts.copy(), person_bbox.copy())
+            else:
+                if track.track_id in self._pose_cache:
+                    person_kpts, _ = self._pose_cache[track.track_id]
+                else:
+                    person_kpts = _empty_kpts
+
+            result.rods.append({
+                "track_id": track.track_id,
+                "bbox": track.bbox.copy().tolist(),
+                "conf": float(track.confidence),
+                "orientation": orientation,
+            })
+            result.person_keypoints[track.track_id] = person_kpts
+
+        return result
