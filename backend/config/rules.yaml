@@ -1,0 +1,21 @@
+# SmartSOP 评分规则配置
+# ─────────────────────
+# 所有状态机参数和评分规则集中配置，不得在代码中写死。
+
+sop:
+  # S0: 劳保检查 — 必需检测的 PPE 类别 ID
+  # 0=safety_hat, 1=work_clothes, 2=safety_shoes, 3=glove
+  required_ppe_items: [0, 1, 2, 3]
+
+  # S0: 连续确认帧数（所有必需 PPE 在连续 N 帧中被检测到 → 通过）
+  safety_confirm_frames: 3
+
+  # S3: 杆 Y 轴上移像素阈值（超过此值视为已抬起检查）
+  rod_lift_threshold: 10.0
+
+scoring:
+  # 总分
+  total_score: 100
+
+  # 各步骤评分（预留，后续根据考评卡配置填充）
+  steps: {}

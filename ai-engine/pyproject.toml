@@ -1,7 +1,7 @@
 [project]
 name = "smart-sop-ai-engine"
-version = "0.3.0"
-description = "SmartSOP AI Engine - YOLO Detection + RTMPose + ByteTrack (OKS)"
+version = "0.4.0"
+description = "SmartSOP - Pure Perception Layer (YOLO + RTMPose + ByteTrack)"
 requires-python = ">=3.10"
 
 dependencies = [
@@ -11,7 +11,8 @@ dependencies = [
     "scipy>=1.10.0",
     "onnxruntime>=1.16.0",
     "huggingface-hub>=0.20.0",
+    "pyyaml>=6.0",
 ]
 
 [project.scripts]
-pose-estimation = "pose_estimation:main"
+smartsop = "app.main:main"

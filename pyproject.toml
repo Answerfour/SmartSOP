@@ -1,0 +1,31 @@
+[project]
+name = "smartsop"
+version = "0.5.0"
+description = "SmartSOP - CRH3 Height Adjustment Rod Assembly Inspection System"
+requires-python = ">=3.10"
+
+dependencies = [
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+ai = [
+    "ultralytics>=8.3.0",
+    "opencv-python>=4.8.0",
+    "numpy>=1.24.0",
+    "scipy>=1.10.0",
+    "onnxruntime-gpu>=1.16.0",
+    "huggingface-hub>=0.20.0",
+]
+backend = [
+    "pyyaml>=6.0",
+    "pydantic>=2.0",
+]
+app = [
+    "opencv-python>=4.8.0",
+    "numpy>=1.24.0",
+    "torch>=2.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["backend*", "app*"]
