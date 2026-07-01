@@ -245,12 +245,16 @@ class SOPPerceptionPipeline:
         self.conf_threshold = conf_threshold
         self.device = device
 
-        # ── 1. 劳保检测器 (yolo12s-safety.pt) ──────────────────────────────
-        print(f"[SOPPerception] 加载 Safety 模型: {safety_model}")
-        self.safety_detector = SafetyDetector(
-            model_path=safety_model,
-            device=device,
-        )
+        # ── 1. 劳保检测器 (yolo12s-safety.pt)（可选）───────────────────────────
+        self.safety_detector: Optional[SafetyDetector] = None
+        if safety_model is not None:
+            print(f"[SOPPerception] 加载 Safety 模型: {safety_model}")
+            self.safety_detector = SafetyDetector(
+                model_path=safety_model,
+                device=device,
+            )
+        else:
+            print("[SOPPerception] Safety 模型未启用")
 
         # ── 2. SOP 检测器 (yolo12s-sop.pt) ────────────────────────────────
         print(f"[SOPPerception] 加载 SOP 模型: {sop_model}")
@@ -291,7 +295,10 @@ class SOPPerceptionPipeline:
         result = PerceptionResult(frame_id=self.tracker.frame_id + 1)
 
         # ── Step 1: Safety 劳保检测 (S0) ──────────────────────────────────
-        result.safety_detections = self.safety_detector.detect(frame, imgsz=imgsz)
+        result.safety_detections = (
+            self.safety_detector.detect(frame, imgsz=imgsz)
+            if self.safety_detector is not None else []
+        )
 
         # ── Step 2: SOP 检测 (S1-S3) ──────────────────────────────────────
         result.sop_detections = self.sop_detector.detect(frame, roi=roi, imgsz=imgsz)

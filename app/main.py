@@ -33,7 +33,7 @@ import torch
 # ── AI 感知层 ────────────────────────────────────────────────────────────────
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ai-engine"))
 from perception import PerceptionPipeline, SOPPerceptionPipeline
-from perception import _expand_to_person, PerceptionResult, classify_orientation, _find_detections_by_name
+from perception import _expand_to_person, PerceptionResult, classify_orientation
 from utils import compute_rod_motion
 
 # ── 后端 ─────────────────────────────────────────────────────────────────────
@@ -46,7 +46,7 @@ from backend import (
 
 # ── 可视化 ───────────────────────────────────────────────────────────────────
 from app.visualizer import (
-    draw_detections, draw_safety_overlay, draw_state_overlay,
+    draw_detections, draw_sop_detections, draw_safety_overlay, draw_state_overlay,
     draw_hud, draw_roi_overlay,
 )
 
@@ -165,16 +165,15 @@ def parse_args():
     p.add_argument("--video", type=str, default=str(DEFAULT_VIDEO))
     p.add_argument("--det-model", type=str, default=DEFAULT_DET_MODEL)
     p.add_argument("--rtmpose-model", type=str, default=None)
-    p.add_argument("--safety-model", type=str, default=DEFAULT_SAFETY_MODEL)
+    p.add_argument("--safety-model", type=str, default=DEFAULT_SAFETY_MODEL, help="YOLO safety model (S0 PPE check)")
     p.add_argument("--sop-model", type=str, default=None, help="YOLO SOP model (enables dual-model mode)")
-    p.add_argument("--no-safety", action="store_true")
     p.add_argument("--conf", type=float, default=0.3)
     p.add_argument("--draw-roi", action="store_true")
     p.add_argument("--roi", type=int, nargs=4, default=[556, 355, 1635, 1119], metavar=("X", "Y", "W", "H"))
     p.add_argument("--imgsz", type=int, default=640)
     p.add_argument("--device", type=str, default="gpu")
     p.add_argument("--track-buffer", type=int, default=30)
-    p.add_argument("--skip-frames", type=int, default=5)
+    p.add_argument("--skip-frames", type=int, default=2)
     p.add_argument("--pose-skip-frames", type=int, default=3)
     p.add_argument("--batch-size", type=int, default=4, help="YOLO batch size for inference")
     p.add_argument("--render-fps", type=int, default=10, help="Render thread target FPS")
@@ -193,29 +192,41 @@ def run(args):
 
     use_sop_mode = args.sop_model is not None
 
-    # ── 不加载 RTMPose 到 perception（由独立线程管理）─────────────────────
+    # ── 加载感知模型 ─────────────────────────────────────────────────
     _rtmpose_model_path = args.rtmpose_model
+
+    # Perception pipeline: 只加载 YOLO 检测器 + 跟踪器（不加载 safety）
     if use_sop_mode:
-        print("[INFO] Dual-model SOP mode enabled")
+        print("[INFO] SOP mode enabled")
         perception = SOPPerceptionPipeline(
-            safety_model=None if args.no_safety else args.safety_model,
+            safety_model=None,  # safety 单独加载
             sop_model=args.sop_model, rtmpose_model=None,
             conf_threshold=args.conf, device=device, track_buffer=args.track_buffer,
         )
     else:
         perception = PerceptionPipeline(
             det_model=args.det_model, rtmpose_model=None,
-            safety_model=None if args.no_safety else args.safety_model,
+            safety_model=None,  # safety 单独加载
             conf_threshold=args.conf, device=device, track_buffer=args.track_buffer,
         )
 
-    # ── 提取模型/跟踪器引用（供 YOLO 线程批量推理）────────────────────
-    _tracker = perception.tracker
-    _safety_det = getattr(perception, 'safety_detector', None)
+    # ── 提取模型引用（供 YOLO 线程使用）────────────────────────────
     _sop_det = getattr(perception, 'sop_detector', None)
     _rod_det = getattr(perception, 'rod_detector', None)
+    # YOLO model 对象（用 model.track() 实现检测+跟踪一体化）
+    _yolo_model = _sop_det.model if _sop_det is not None else (_rod_det.model if _rod_det is not None else None)
+    if _yolo_model is not None:
+        _yolo_device = _sop_det._yolo_device if _sop_det else _rod_det._yolo_device
+        print(f"[INFO] YOLO model.track() 模式 (device={_yolo_device})")
+
+    # ── Safety 模型（可选，单独加载）──────────────────────────────────
+    _safety_det = None
+    if args.safety_model:
+        from detectors import SafetyDetector
+        _safety_det = SafetyDetector(model_path=args.safety_model, device=device)
+        print(f"[INFO] Safety 模型已加载: {args.safety_model}")
     _safety_batch_counter = 0
-    _safety_every_n = 3  # 每 3 个 batch 跑一次 safety（劳保变化慢）──────
+    _safety_every_n = 15  # 每 15 帧跑一次 safety（劳保变化很慢）
     _separate_pose = None
     if _rtmpose_model_path or True:  # 始终加载，用于 S2 交互
         try:
@@ -331,6 +342,7 @@ def run(args):
     def _yolo_thread():
         nonlocal detect_count, _safety_batch_counter
         _empty_kpts = np.zeros((17, 3), dtype=np.float32)
+        _class_names = _sop_det.class_names if _sop_det else (_rod_det.class_names if _rod_det else {})
 
         while not _stop.is_set():
             # ── 攒批 ──
@@ -348,70 +360,87 @@ def run(args):
             fns = [fn for _, fn in batch]
             n = len(frames_list)
 
-            # ── YOLO 批量推理（单次 GPU 调用处理 N 帧）─────────────────
-            # Safety: 每 N 个 batch 跑一次（劳保变化慢）
-            run_safety = (_safety_det is not None and
+            # ── Safety: S0 完成后停止检测，否则每 N 帧跑一次 ──────────
+            _s0_done = not state_machine.current_state.value.startswith("S0")
+            run_safety = (_safety_det is not None and not _s0_done and
                          _safety_batch_counter % _safety_every_n == 0)
-            _safety_batch_counter += 1
+            _safety_batch_counter += n
             if run_safety:
                 safety_batch = _safety_det.detect_batch(frames_list, imgsz=args.imgsz)
             else:
                 safety_batch = [[] for _ in range(n)]
 
-            # SOP or Rod
-            if use_sop_mode and _sop_det is not None:
-                sop_batch = _sop_det.detect_batch(frames_list, roi=roi, imgsz=args.imgsz)
-            elif _rod_det is not None:
-                rod_batch = _rod_det.detect_batch(frames_list, roi=roi, imgsz=args.imgsz)
-                sop_batch = []
-                for rod_boxes, rod_confs in rod_batch:
-                    dets = []
-                    for j in range(len(rod_boxes)):
-                        dets.append({"class_id": 0, "class_name": "rod",
-                                     "bbox": rod_boxes[j].tolist(), "conf": float(rod_confs[j])})
-                    sop_batch.append(dets)
-            else:
-                sop_batch = [[] for _ in range(n)]
-
-            # ── 逐帧: 跟踪 + 构建结果 ──
+            # ── YOLO model.track() 逐帧（检测 + ByteTrack 一体化）──────
             for i in range(n):
                 detect_count += 1
                 fn = fns[i]
-                h_f, w_f = frames_list[i].shape[:2]
+                frame = frames_list[i]
+                h_f, w_f = frame.shape[:2]
 
-                result = PerceptionResult(
-                    frame_id=_tracker.frame_id + 1,
+                # model.track() = YOLO 检测 + ByteTrack 跟踪（C++ 优化）
+                track_results = _yolo_model.track(
+                    frame,
+                    conf=args.conf,
+                    persist=True,
+                    tracker="bytetrack.yaml",
+                    verbose=False,
+                    imgsz=args.imgsz,
+                )
+                result = track_results[0]
+
+                # 解析检测结果 + ROI 过滤
+                rod_dets = []
+                sop_dets = []
+
+                if result.boxes is not None and result.boxes.id is not None:
+                    boxes = result.boxes.xyxy.cpu().numpy()
+                    track_ids = result.boxes.id.cpu().numpy().astype(int)
+                    class_ids = result.boxes.cls.cpu().numpy().astype(int)
+                    confs = result.boxes.conf.cpu().numpy()
+
+                    for j in range(len(boxes)):
+                        bx1, by1, bx2, by2 = boxes[j]
+                        if roi:
+                            cx = (bx1 + bx2) / 2
+                            cy = (by1 + by2) / 2
+                            rx, ry, rw, rh = roi
+                            if cx < rx or cx > rx + rw or cy < ry or cy > ry + rh:
+                                continue
+
+                        cid = int(class_ids[j])
+                        name = _class_names.get(cid, f"cls{cid}")
+                        det = {
+                            "class_id": cid,
+                            "class_name": name,
+                            "bbox": boxes[j].tolist(),
+                            "conf": float(confs[j]),
+                            "track_id": int(track_ids[j]),
+                        }
+                        if name == "rod":
+                            rod_dets.append(det)
+                        sop_dets.append(det)
+
+                # 构建 PerceptionResult
+                perc_result = PerceptionResult(
+                    frame_id=detect_count,
                     safety_detections=safety_batch[i],
-                    sop_detections=sop_batch[i] if use_sop_mode else [],
+                    sop_detections=sop_dets if use_sop_mode else [],
                 )
 
-                # 提取 rod 并跟踪
-                rod_dets = _find_detections_by_name(sop_batch[i], "rod") if use_sop_mode else sop_batch[i]
-
-                if len(rod_dets) == 0:
-                    _tracker.update(np.array([]), np.array([]))
-                else:
-                    rod_boxes = np.array([d["bbox"] for d in rod_dets], dtype=np.float32)
-                    rod_confs = np.array([d["conf"] for d in rod_dets], dtype=np.float32)
-                    if len(rod_boxes) > 1:
-                        best_idx = np.argmax(rod_confs)
-                        rod_boxes = rod_boxes[best_idx:best_idx + 1]
-                        rod_confs = rod_confs[best_idx:best_idx + 1]
-                    active_tracks = _tracker.update(rod_boxes, rod_confs)
-
-                    for track in active_tracks:
-                        orientation = classify_orientation(track.bbox)
-                        result.rods.append({
-                            "track_id": track.track_id,
-                            "bbox": track.bbox.copy().tolist(),
-                            "conf": float(track.confidence),
-                            "orientation": orientation,
-                        })
-                        result.person_keypoints[track.track_id] = _empty_kpts.copy()
+                # Rod 跟踪结果（来自 model.track()）
+                for rod in rod_dets:
+                    orientation = classify_orientation(np.array(rod["bbox"]))
+                    perc_result.rods.append({
+                        "track_id": rod["track_id"],
+                        "bbox": rod["bbox"],
+                        "conf": rod["conf"],
+                        "orientation": orientation,
+                    })
+                    perc_result.person_keypoints[rod["track_id"]] = _empty_kpts.copy()
 
                 with _lock:
-                    _shared["yolo_result"] = result
-                    _shared["merged_result"] = result
+                    _shared["yolo_result"] = perc_result
+                    _shared["merged_result"] = perc_result
                     _shared["merged_frame_no"] = fn
 
                 if _separate_pose is not None and detect_count % pose_skip_frames == 1:
@@ -544,6 +573,7 @@ def run(args):
             if draw_result is not None:
                 draw_detections(frame, draw_result.rods, draw_result.person_keypoints,
                                 sop_state=state_machine.current_state.value)
+                draw_sop_detections(frame, draw_result.sop_detections)
                 draw_safety_overlay(frame, draw_result.safety_detections,
                                     state_machine.get_safety_status())
                 if roi:

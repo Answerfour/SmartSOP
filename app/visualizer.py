@@ -117,6 +117,56 @@ def draw_detections(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# SOP 目标检测绘制 (lever, detergent, ball_joint 等)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# SOP 目标颜色 (BGR)
+_SOP_COLORS = {
+    "lever":     (255, 128, 0),   # 橙色
+    "detergent": (0, 165, 255),   # 橘红
+    "ball_joint":(200, 100, 50),  # 棕色
+    "rod":       (0, 255, 0),     # 绿色（仅备用，杆由 draw_detections 画）
+}
+_SOP_DEFAULT_COLOR = (200, 200, 200)
+
+
+def draw_sop_detections(
+    frame: np.ndarray,
+    sop_detections: list[dict],
+) -> None:
+    """
+    绘制 SOP 目标检测框（lever, detergent, ball_joint 等）。
+    不绘制 rod（由 draw_detections 负责）。
+
+    Args:
+        frame:           视频帧
+        sop_detections:  PerceptionResult.sop_detections 列表
+    """
+    for det in sop_detections:
+        name = det.get("class_name", "")
+        if name == "rod":
+            continue  # rod 由 draw_detections 画
+
+        bbox = det["bbox"]
+        conf = det.get("conf", 0.0)
+        track_id = det.get("track_id", -1)
+        color = _SOP_COLORS.get(name, _SOP_DEFAULT_COLOR)
+
+        x1, y1, x2, y2 = map(int, bbox)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+
+        tid_str = f"#{track_id}" if track_id >= 0 else ""
+        label = f"{name}{tid_str} {conf:.2f}"
+        font_scale = 0.55
+        thickness = 1
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+        label_y = max(0, y1 - 6)
+        cv2.rectangle(frame, (x1, label_y - th - 4), (x1 + tw + 4, label_y + 2), color, -1)
+        cv2.putText(frame, label, (x1 + 2, label_y - 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), thickness, cv2.LINE_AA)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # 劳保检测叠加层
 # ═══════════════════════════════════════════════════════════════════════════════
 
