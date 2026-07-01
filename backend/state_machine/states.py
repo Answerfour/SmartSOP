@@ -1,7 +1,7 @@
 """
 SOP States
 ──────────
-标准作业流程状态枚举 S0 → S7。
+标准作业流程状态枚举 INIT → S0 → S7。
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from enum import Enum
 
 
 class SOPState(str, Enum):
+    INIT_IDLE = "等待检测"
     S0_SAFETY_CHECK = "S0: 劳保检查"
     S1_DISASSEMBLE_LEVER = "S1: 拆卸杠杆"
     S2_CLEAN_BALL_JOINT = "S2: 清洁球头"
@@ -22,6 +23,7 @@ class SOPState(str, Enum):
 
 # ── 状态顺序表（用于严格顺序校验）───────────────────────────────────────────
 STATE_ORDER = [
+    SOPState.INIT_IDLE,
     SOPState.S0_SAFETY_CHECK,
     SOPState.S1_DISASSEMBLE_LEVER,
     SOPState.S2_CLEAN_BALL_JOINT,

@@ -1,13 +1,14 @@
 """
 SOP State Machine
 ──────────────────
-标准作业流程状态机 S0 → S7，严格顺序执行，不允许跳跃。
+标准作业流程状态机 INIT → S0 → S7，严格顺序执行，不允许跳跃。
 
 已实现的状态转换：
+  INIT: 初始等待 — 收到第一个检测结果后自动进入 S0
   S0: 劳保检查 — 检测到 >= min_ppe_count 种 PPE，连续 N 帧确认 → 通过
   S1: 拆卸杠杆 — lever 与 rod 中心距离超过阈值，连续 N 帧确认 → 通过
   S2: 清洁球头 — 手部关键点与 detergent bbox 距离低于阈值，连续 N 帧确认 → 通过
-  S3: 检查整杆 — 检测到 rod 存在 + 杆运动/方向变化 → 通过
+  S3: 检查整杆 — 检测到 rod 方向变化或位置提升，连续 N 帧确认 → 通过
 
 参数从 backend/config/rules.yaml 读取（通过 Settings）。
 """
@@ -38,7 +39,7 @@ class SOPStateMachine:
     SOP 严格顺序状态机
 
     事件驱动：
-      - handle_safety_event(event)       → S0 劳保检查
+      - handle_safety_event(event)       → INIT→S0 / S0 劳保检查
       - handle_sop_detection(event)       → S1 拆卸杠杆 / S3 检查整杆
       - handle_hand_interaction(event)    → S2 清洁球头
       - handle_rod_motion(event)          → S3 检查整杆（兼容旧接口）
@@ -49,7 +50,7 @@ class SOPStateMachine:
             settings = Settings.from_yaml()
 
         sop = settings.sop
-        self._current_idx: int = 0
+        self._current_idx: int = 0  # STATE_ORDER[0] = INIT_IDLE
 
         # ── S0 参数 ──
         self._min_ppe_count = sop.min_ppe_count
@@ -75,6 +76,7 @@ class SOPStateMachine:
         self._rod_initial_cy: float | None = None
         self._rod_initial_orientation: str | None = None
         self._rod_inspection_done = False
+        self._rod_consecutive = 0  # S3 连续帧确认计数器
 
         # ── 通用 ──
         self.events_log: list[dict] = []
@@ -91,6 +93,16 @@ class SOPStateMachine:
     # ── S0: 劳保检查 ──────────────────────────────────────────────────────────
 
     def handle_safety_event(self, event: SafetyEvent) -> SOPState:
+        # INIT → S0: 收到第一个安全检测事件时自动启动
+        if self.current_state == SOPState.INIT_IDLE:
+            self._advance_state()
+            self.events_log.append({
+                "state": "INIT_IDLE",
+                "action": "started",
+                "frame_id": event.frame_id,
+            })
+            # 继续处理 S0 逻辑（fall through）
+
         if self.current_state != SOPState.S0_SAFETY_CHECK:
             return self.current_state
         if self._safety_passed:
@@ -181,6 +193,11 @@ class SOPStateMachine:
                 orient_changed = curr_orient != self._rod_initial_orientation
 
                 if y_lifted or orient_changed:
+                    self._rod_consecutive += 1
+                else:
+                    self._rod_consecutive = 0
+
+                if self._rod_consecutive >= self._rod_confirm_frames:
                     self._rod_inspection_done = True
                     self._advance_state()
                     self.events_log.append({
@@ -243,6 +260,11 @@ class SOPStateMachine:
         orientation_changed = event.orientation_changed
 
         if y_lifted or orientation_changed:
+            self._rod_consecutive += 1
+        else:
+            self._rod_consecutive = 0
+
+        if self._rod_consecutive >= self._rod_confirm_frames:
             self._rod_inspection_done = True
             self._advance_state()
             self.events_log.append({

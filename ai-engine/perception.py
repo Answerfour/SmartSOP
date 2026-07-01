@@ -253,8 +253,6 @@ class SOPPerceptionPipeline:
                 model_path=safety_model,
                 device=device,
             )
-        else:
-            print("[SOPPerception] Safety 模型未启用")
 
         # ── 2. SOP 检测器 (yolo12s-sop.pt) ────────────────────────────────
         print(f"[SOPPerception] 加载 SOP 模型: {sop_model}")

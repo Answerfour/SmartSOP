@@ -60,6 +60,21 @@ DEFAULT_DET_MODEL = str(_PROJECT_ROOT / "models" / "detection" / "yolo12s-rod.pt
 DEFAULT_SAFETY_MODEL = str(_PROJECT_ROOT / "models" / "detection" / "yolo12s-safety.pt")
 DEFAULT_SOP_MODEL = str(_PROJECT_ROOT / "models" / "detection" / "yolo12s-sop.pt")
 
+# ── 快照保存路径 ──────────────────────────────────────────────────────────────
+_SNAPSHOT_DIR = _PROJECT_ROOT / "storage" / "snapshots"
+
+
+def save_state_snapshot(frame: np.ndarray, frame_no: int, prev_state: str, new_state: str) -> None:
+    """状态转换时保存关键帧到 snapshots 目录"""
+    _SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    # Windows 文件名不允许特殊字符，替换掉冒号和空格
+    safe_state = new_state.replace(":", "_").replace(" ", "_").replace("/", "_")
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    filename = f"{safe_state}_frame{frame_no:05d}_{timestamp}.jpg"
+    filepath = _SNAPSHOT_DIR / filename
+    cv2.imwrite(str(filepath), frame)
+    print(f"  [SNAPSHOT] 状态转换截图已保存: {filepath}")
+
 
 # ── 辅助函数 ──────────────────────────────────────────────────────────────────
 
@@ -167,7 +182,7 @@ def parse_args():
     p.add_argument("--rtmpose-model", type=str, default=None)
     p.add_argument("--safety-model", type=str, default=DEFAULT_SAFETY_MODEL, help="YOLO safety model (S0 PPE check)")
     p.add_argument("--sop-model", type=str, default=None, help="YOLO SOP model (enables dual-model mode)")
-    p.add_argument("--conf", type=float, default=0.3)
+    p.add_argument("--conf", type=float, default=0.15, help="检测置信度阈值 (默认0.15，ROI内单物品场景)")
     p.add_argument("--draw-roi", action="store_true")
     p.add_argument("--roi", type=int, nargs=4, default=[556, 355, 1635, 1119], metavar=("X", "Y", "W", "H"))
     p.add_argument("--imgsz", type=int, default=640)
@@ -176,7 +191,9 @@ def parse_args():
     p.add_argument("--skip-frames", type=int, default=2)
     p.add_argument("--pose-skip-frames", type=int, default=3)
     p.add_argument("--batch-size", type=int, default=4, help="YOLO batch size for inference")
-    p.add_argument("--render-fps", type=int, default=10, help="Render thread target FPS")
+    p.add_argument("--render-fps", type=int, default=10, help="Render FPS when --no-smooth is used")
+    p.add_argument("--no-smooth", action="store_true",
+                   help="Disable smooth playback, render at fixed --render-fps instead")
     return p.parse_args()
 
 
@@ -285,7 +302,16 @@ def run(args):
     pose_skip_frames = args.pose_skip_frames; detect_count = 0; prev_rod_bbox = None
     last_perception = None
     batch_size = args.batch_size
-    render_interval = 1.0 / args.render_fps
+
+    # ── 渲染帧率 ──────────────────────────────────────────────────────
+    # 默认: 按视频原始帧率播放（流畅）；--no-smooth: 按 render_fps 播放
+    if args.no_smooth:
+        render_interval = 1.0 / args.render_fps
+        print(f"[INFO] 渲染={args.render_fps}FPS (去掉 --no-smooth 可切换原始帧率播放)")
+    else:
+        render_interval = 1.0 / fps_video
+        skip_frames = max(2, int(fps_video / 10))  # 每 ~10 帧检测一次，保证流畅
+        print(f"[INFO] 平滑模式: 渲染={fps_video:.1f}FPS, 检测每{skip_frames}帧")
 
     # ═══════════════════════════════════════════════════════════════════════
     # 4-Thread Pipeline: decode → YOLO(batch) → RTMPose(async) → render
@@ -343,108 +369,128 @@ def run(args):
         nonlocal detect_count, _safety_batch_counter
         _empty_kpts = np.zeros((17, 3), dtype=np.float32)
         _class_names = _sop_det.class_names if _sop_det else (_rod_det.class_names if _rod_det else {})
+        _logged_first = False
+        print(f"[YOLO] 线程已启动 (class_names={_class_names})")
 
         while not _stop.is_set():
-            # ── 攒批 ──
-            batch = []
-            while len(batch) < batch_size:
-                try:
-                    item = _frame_q.get(timeout=0.5)
-                    batch.append(item)
-                except queue.Empty:
-                    break
-            if not batch:
-                continue
+            try:
+                # ── 攒批 ──
+                batch = []
+                while len(batch) < batch_size:
+                    try:
+                        item = _frame_q.get(timeout=0.5)
+                        batch.append(item)
+                    except queue.Empty:
+                        break
+                if not batch:
+                    continue
 
-            frames_list = [f for f, _ in batch]
-            fns = [fn for _, fn in batch]
-            n = len(frames_list)
+                frames_list = [f for f, _ in batch]
+                fns = [fn for _, fn in batch]
+                n = len(frames_list)
 
-            # ── Safety: S0 完成后停止检测，否则每 N 帧跑一次 ──────────
-            _s0_done = not state_machine.current_state.value.startswith("S0")
-            run_safety = (_safety_det is not None and not _s0_done and
-                         _safety_batch_counter % _safety_every_n == 0)
-            _safety_batch_counter += n
-            if run_safety:
-                safety_batch = _safety_det.detect_batch(frames_list, imgsz=args.imgsz)
-            else:
-                safety_batch = [[] for _ in range(n)]
+                # ── Safety: S0 完成后停止检测，否则每 N 帧跑一次 ──────────
+                _cur_sm_state = state_machine.current_state.value
+                _s0_done = not (_cur_sm_state.startswith("S0") or _cur_sm_state == "等待检测")
+                run_safety = (_safety_det is not None and not _s0_done and
+                             _safety_batch_counter % _safety_every_n == 0)
+                _safety_batch_counter += n
+                if run_safety:
+                    safety_batch = _safety_det.detect_batch(frames_list, imgsz=args.imgsz)
+                else:
+                    safety_batch = [[] for _ in range(n)]
 
-            # ── YOLO model.track() 逐帧（检测 + ByteTrack 一体化）──────
-            for i in range(n):
-                detect_count += 1
-                fn = fns[i]
-                frame = frames_list[i]
-                h_f, w_f = frame.shape[:2]
+                # ── YOLO model.track() 逐帧（检测 + ByteTrack 一体化）──────
+                for i in range(n):
+                    detect_count += 1
+                    fn = fns[i]
+                    frame = frames_list[i]
+                    h_f, w_f = frame.shape[:2]
 
-                # model.track() = YOLO 检测 + ByteTrack 跟踪（C++ 优化）
-                track_results = _yolo_model.track(
-                    frame,
-                    conf=args.conf,
-                    persist=True,
-                    tracker="bytetrack.yaml",
-                    verbose=False,
-                    imgsz=args.imgsz,
-                )
-                result = track_results[0]
+                    # model.track() = YOLO 检测 + ByteTrack 跟踪（C++ 优化）
+                    track_results = _yolo_model.track(
+                        frame,
+                        conf=args.conf,
+                        persist=True,
+                        tracker="bytetrack.yaml",
+                        verbose=False,
+                        imgsz=args.imgsz,
+                    )
+                    result = track_results[0]
 
-                # 解析检测结果 + ROI 过滤
-                rod_dets = []
-                sop_dets = []
+                    # 解析检测结果 + ROI 过滤
+                    rod_dets = []
+                    sop_dets = []
+                    _raw_det_count = 0
 
-                if result.boxes is not None and result.boxes.id is not None:
-                    boxes = result.boxes.xyxy.cpu().numpy()
-                    track_ids = result.boxes.id.cpu().numpy().astype(int)
-                    class_ids = result.boxes.cls.cpu().numpy().astype(int)
-                    confs = result.boxes.conf.cpu().numpy()
+                    if result.boxes is not None and result.boxes.id is not None:
+                        boxes = result.boxes.xyxy.cpu().numpy()
+                        track_ids = result.boxes.id.cpu().numpy().astype(int)
+                        class_ids = result.boxes.cls.cpu().numpy().astype(int)
+                        confs = result.boxes.conf.cpu().numpy()
+                        _raw_det_count = len(boxes)
 
-                    for j in range(len(boxes)):
-                        bx1, by1, bx2, by2 = boxes[j]
-                        if roi:
-                            cx = (bx1 + bx2) / 2
-                            cy = (by1 + by2) / 2
-                            rx, ry, rw, rh = roi
-                            if cx < rx or cx > rx + rw or cy < ry or cy > ry + rh:
-                                continue
+                        for j in range(len(boxes)):
+                            bx1, by1, bx2, by2 = boxes[j]
+                            if roi:
+                                cx = (bx1 + bx2) / 2
+                                cy = (by1 + by2) / 2
+                                rx, ry, rw, rh = roi
+                                if cx < rx or cx > rx + rw or cy < ry or cy > ry + rh:
+                                    continue
 
-                        cid = int(class_ids[j])
-                        name = _class_names.get(cid, f"cls{cid}")
-                        det = {
-                            "class_id": cid,
-                            "class_name": name,
-                            "bbox": boxes[j].tolist(),
-                            "conf": float(confs[j]),
-                            "track_id": int(track_ids[j]),
-                        }
-                        if name == "rod":
-                            rod_dets.append(det)
-                        sop_dets.append(det)
+                            cid = int(class_ids[j])
+                            name = _class_names.get(cid, f"cls{cid}")
+                            det = {
+                                "class_id": cid,
+                                "class_name": name,
+                                "bbox": boxes[j].tolist(),
+                                "conf": float(confs[j]),
+                                "track_id": int(track_ids[j]),
+                            }
+                            if name == "rod":
+                                rod_dets.append(det)
+                            sop_dets.append(det)
 
-                # 构建 PerceptionResult
-                perc_result = PerceptionResult(
-                    frame_id=detect_count,
-                    safety_detections=safety_batch[i],
-                    sop_detections=sop_dets if use_sop_mode else [],
-                )
+                    # 构建 PerceptionResult
+                    perc_result = PerceptionResult(
+                        frame_id=detect_count,
+                        safety_detections=safety_batch[i],
+                        sop_detections=sop_dets if use_sop_mode else [],
+                    )
 
-                # Rod 跟踪结果（来自 model.track()）
-                for rod in rod_dets:
-                    orientation = classify_orientation(np.array(rod["bbox"]))
-                    perc_result.rods.append({
-                        "track_id": rod["track_id"],
-                        "bbox": rod["bbox"],
-                        "conf": rod["conf"],
-                        "orientation": orientation,
-                    })
-                    perc_result.person_keypoints[rod["track_id"]] = _empty_kpts.copy()
+                    # Rod 跟踪结果（来自 model.track()）
+                    for rod in rod_dets:
+                        orientation = classify_orientation(np.array(rod["bbox"]))
+                        perc_result.rods.append({
+                            "track_id": rod["track_id"],
+                            "bbox": rod["bbox"],
+                            "conf": rod["conf"],
+                            "orientation": orientation,
+                        })
+                        perc_result.person_keypoints[rod["track_id"]] = _empty_kpts.copy()
 
-                with _lock:
-                    _shared["yolo_result"] = perc_result
-                    _shared["merged_result"] = perc_result
-                    _shared["merged_frame_no"] = fn
+                    with _lock:
+                        _shared["yolo_result"] = perc_result
+                        _shared["merged_result"] = perc_result
+                        _shared["merged_frame_no"] = fn
 
-                if _separate_pose is not None and detect_count % pose_skip_frames == 1:
-                    _pose_needed.set()
+                    # 首次检测确认输出
+                    if not _logged_first:
+                        _logged_first = True
+                        det_names = [d["class_name"] for d in sop_dets]
+                        rod_names = [d["class_name"] for d in rod_dets]
+                        print(f"[YOLO] 首次检测 frame={fn}: "
+                              f"原始检测={_raw_det_count}个, "
+                              f"ROI后={len(sop_dets)}个{det_names}, "
+                              f"rod={len(rod_dets)}个{rod_names}")
+
+                    if _separate_pose is not None and detect_count % pose_skip_frames == 1:
+                        _pose_needed.set()
+
+            except Exception as e:
+                print(f"[YOLO] 线程异常: {type(e).__name__}: {e}")
+                import traceback; traceback.print_exc()
 
     # ── Thread 3: RTMPose (async, separate CUDA stream) ───────────────────
     def _pose_thread():
@@ -509,18 +555,25 @@ def run(args):
     t_pose = threading.Thread(target=_pose_thread, daemon=True)
     t_decode.start(); t_yolo.start(); t_pose.start()
 
-    print(f"\n[INFO] 4-thread pipeline: decode + YOLO(batch={batch_size}) + RTMPose + render({args.render_fps}fps)")
+    print(f"\n[INFO] 4-thread pipeline: decode + YOLO(batch={batch_size}) + RTMPose + render({'smooth' if not args.no_smooth else str(args.render_fps)+'fps'})")
     print(f"{'=' * 60}")
 
-    # ── Thread 4: Render (main thread, fixed FPS) ─────────────────────────
-    _render_prev = time.time()
+    # ── Thread 4: Render (main thread, absolute timing) ─────────────────────
+    _render_start = time.time()
+    _render_frame_count = 0
+    _prev_state_for_snapshot = state_machine.current_state.value
     try:
         while True:
-            now = time.time()
-            elapsed = now - _render_prev
-            if elapsed < render_interval:
-                time.sleep(max(0, render_interval - elapsed - 0.002))
-            _render_prev = time.time()
+            # 绝对时间戳控制：确保视频按原始帧率播放，不加速不减速
+            if not paused:
+                target_time = _render_start + _render_frame_count * render_interval
+                now = time.time()
+                sleep_time = target_time - now
+                if sleep_time > 0.001:
+                    time.sleep(sleep_time - 0.001)
+                _render_frame_count += 1
+            else:
+                time.sleep(0.03)
 
             with _lock:
                 frame = _shared["frame"].copy()
@@ -532,9 +585,10 @@ def run(args):
             if is_eof and fn <= frame_no:
                 print(f"\n[INFO] Video finished ({fn} frames)"); break
 
-            # ── 处理新的合并结果 → 发布事件 ──
+            # ── 处理新的合并结果 → 发布事件 + 终端输出 ──
             if merged is not None and merged != last_perception:
                 last_perception = merged
+                _prev_state = state_machine.current_state.value
 
                 if merged.safety_detections:
                     event_bus.publish_safety(SafetyEvent(
@@ -565,10 +619,24 @@ def run(args):
                         delta_cy=delta_cy, orientation_changed=orientation_changed))
                     prev_rod_bbox = curr_bbox
 
+                # ── 终端识别状态输出 ──
+                _cur_state = state_machine.current_state.value
+                _det_summary = []
+                if merged.safety_detections:
+                    ppe_names = [d["class_name"] for d in merged.safety_detections]
+                    _det_summary.append(f"safety={len(ppe_names)}个{ppe_names}")
+                if merged.sop_detections:
+                    sop_names = [d["class_name"] for d in merged.sop_detections]
+                    _det_summary.append(f"sop={len(sop_names)}个{sop_names}")
                 if merged.rods:
-                    print_frame_status(merged, state_machine.current_state, fn, fn / fps_video)
+                    rod_info = [f"ID{r['track_id']}[{r['orientation'][0].upper()}]" for r in merged.rods]
+                    _det_summary.append(f"rod={rod_info}")
+                if _det_summary:
+                    print(f"\n[Frame {fn:05d} | {fn/fps_video:.2f}s | {_cur_state}]")
+                    for s in _det_summary:
+                        print(f"  {s}")
 
-            # ── 可视化 ──
+            # ── 可视化（先绘制识别框，确保截图包含检测结果）──────────────
             draw_result = last_perception
             if draw_result is not None:
                 draw_detections(frame, draw_result.rods, draw_result.person_keypoints,
@@ -579,6 +647,16 @@ def run(args):
                 if roi:
                     draw_roi_overlay(frame, roi)
             draw_state_overlay(frame, state_machine.current_state.value)
+
+            # ── 状态转换截图（在绘制识别框之后保存，确保截图带框）──────────
+            _new_state = state_machine.current_state.value
+            if _new_state != _prev_state_for_snapshot:
+                if _prev_state_for_snapshot != "等待检测":
+                    print(f"\n  >>> 状态完成: {_prev_state_for_snapshot} -> {_new_state}")
+                    save_state_snapshot(frame, fn, _prev_state_for_snapshot, _new_state)
+                else:
+                    print(f"\n  >>> 检测启动: {_prev_state_for_snapshot} -> {_new_state}")
+                _prev_state_for_snapshot = _new_state
 
             t_now = time.time(); dt = t_now - t_prev
             fps = 1.0 / dt if dt > 0 else 0.0; t_prev = t_now
@@ -593,6 +671,10 @@ def run(args):
             elif key in (ord("p"), ord(" ")):
                 with _lock:
                     paused = not paused
+                    if not paused:
+                        # resume 时重置时间基准，避免补帧爆发
+                        _render_start = time.time()
+                        _render_frame_count = 0
                 print(f"[INFO] {'Paused' if paused else 'Resumed'}")
 
     finally:
