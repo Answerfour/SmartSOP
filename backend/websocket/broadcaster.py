@@ -54,23 +54,26 @@ class EventBroadcaster:
     def ws_manager(self) -> WSConnectionManager:
         return self._ws_manager
 
-    def _get_loop(self) -> asyncio.AbstractEventLoop:
-        """获取或缓存事件循环"""
-        if self._loop is None or self._loop.is_closed():
-            try:
-                self._loop = asyncio.get_running_loop()
-            except RuntimeError:
-                self._loop = asyncio.new_event_loop()
+    def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """
+        注入外部事件循环（uvicorn 线程）
+
+        用于跨线程安全调度：main.py render 线程 → uvicorn asyncio 线程
+        """
+        self._loop = loop
+        logger.info(f"[Broadcast] Event loop injected: {loop}")
+
+    def _get_loop(self) -> Optional[asyncio.AbstractEventLoop]:
+        """获取已注入的事件循环"""
         return self._loop
 
     def _schedule(self, coro) -> None:
-        """非阻塞调度协程执行"""
+        """跨线程安全调度协程到 uvicorn 事件循环"""
+        loop = self._get_loop()
+        if loop is None or loop.is_closed():
+            return
         try:
-            loop = self._get_loop()
-            if loop.is_running():
-                asyncio.ensure_future(coro, loop=loop)
-            else:
-                loop.run_until_complete(coro)
+            asyncio.run_coroutine_threadsafe(coro, loop)
         except Exception as e:
             logger.error(f"[Broadcast] Schedule error: {e}")
 

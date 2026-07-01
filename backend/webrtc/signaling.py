@@ -105,11 +105,16 @@ class SignalingHandler:
             logger.warning(f"[Signaling] No peer for session={session_id}")
             return
 
-        ice_candidate = RTCIceCandidate(
-            sdpMid=candidate.get("sdpMid", ""),
-            sdpMLineIndex=candidate.get("sdpMLineIndex", 0),
-            candidate=candidate.get("candidate", ""),
-        )
+        # 解析 SDP candidate 字符串为 RTCIceCandidate 对象
+        from aiortc.sdp import candidate_from_sdp
+        candidate_str = candidate.get("candidate", "")
+        if not candidate_str:
+            logger.warning("[Signaling] Empty ICE candidate, ignoring")
+            return
+
+        ice_candidate = candidate_from_sdp(candidate_str)
+        ice_candidate.sdpMid = candidate.get("sdpMid", "")
+        ice_candidate.sdpMLineIndex = candidate.get("sdpMLineIndex", 0)
         await peer.pc.addRemoteCandidate(ice_candidate)
         logger.debug(f"[Signaling] ICE candidate added for session={session_id}")
 

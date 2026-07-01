@@ -18,7 +18,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from ..models.database import init_db, close_db
-from .v1 import task, assessment, state, score, report, ai_event, video
+from .v1 import task, assessment, state, score, report, ai_event, session, engine
 
 # WebRTC & WebSocket
 from ..webrtc.service import init_webrtc, shutdown_webrtc, router as webrtc_router
@@ -73,7 +73,8 @@ def create_app() -> FastAPI:
     app.include_router(score.router, prefix="/api/v1")
     app.include_router(report.router, prefix="/api/v1")
     app.include_router(ai_event.router, prefix="/api/v1")
-    app.include_router(video.router, prefix="/api/v1")
+    app.include_router(session.router, prefix="/api/v1")
+    app.include_router(engine.router, prefix="/api/v1")
 
     # ── 注册 WebRTC 信令路由 ──
     app.include_router(webrtc_router)

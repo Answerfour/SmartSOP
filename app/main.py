@@ -23,6 +23,8 @@ import time
 import threading
 import queue
 import copy
+import asyncio
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -54,7 +56,7 @@ from app.visualizer import (
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_VIDEO = (
     _PROJECT_ROOT / "storage" / "video" / "processing"
-    / "12号检修工作台_小部件检修线_20260624100634_20260624104153_323199-00.10.24.073-00.19.38.532-step123.mp4"
+    / "12号检修工作台_小部件检修线_20260624100634_20260624104153_323199.mp4"
 )
 DEFAULT_DET_MODEL = str(_PROJECT_ROOT / "models" / "detection" / "yolo12s-rod.pt")
 DEFAULT_SAFETY_MODEL = str(_PROJECT_ROOT / "models" / "detection" / "yolo12s-safety.pt")
@@ -194,10 +196,71 @@ def parse_args():
     p.add_argument("--render-fps", type=int, default=10, help="Render FPS when --no-smooth is used")
     p.add_argument("--no-smooth", action="store_true",
                    help="Disable smooth playback, render at fixed --render-fps instead")
+    # ── Backend API 服务 ──
+    p.add_argument("--serve", action="store_true",
+                   help="启动 Backend API 服务 (WebRTC + WebSocket + REST)")
+    p.add_argument("--serve-only", action="store_true",
+                   help="仅启动 API 服务器，不运行 AI 引擎（通过前端控制引擎）")
+    p.add_argument("--host", type=str, default="0.0.0.0", help="API 服务监听地址")
+    p.add_argument("--port", type=int, default=8000, help="API 服务监听端口")
+    p.add_argument("--session-id", type=str, default=None,
+                   help="会话 ID (默认自动生成)")
     return p.parse_args()
 
 
 def run(args):
+    # ── serve-only 模式：仅启动 API 服务器，不运行 AI 引擎 ──
+    if args.serve_only:
+        import uvicorn
+        from backend.api.app import create_app
+        from backend.webrtc.service import init_webrtc
+        from backend.websocket.broadcaster import get_broadcaster
+
+        session_id = args.session_id or f"smartsop-{uuid.uuid4().hex[:8]}"
+        print(f"\n[SERVER] 启动 Backend API 服务 (serve-only 模式)...")
+        print(f"  Session ID: {session_id}")
+        print(f"  启动引擎:   POST http://{args.host}:{args.port}/api/v1/engine/start")
+        print(f"  停止引擎:   POST http://{args.host}:{args.port}/api/v1/engine/stop")
+        print(f"  健康检查:   http://{args.host}:{args.port}/health")
+        print(f"  API 文档:   http://{args.host}:{args.port}/docs")
+
+        # 创建事件循环
+        _loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(_loop)
+
+        # 初始化 WebRTC 服务
+        init_webrtc()
+
+        # 初始化 WebSocket 广播器
+        broadcaster = get_broadcaster()
+        broadcaster.set_event_loop(_loop)
+
+        # 更新会话状态
+        from backend.api.v1.session import update_session_state
+        update_session_state(
+            session_id=session_id,
+            state_machine_state="待机",
+            host=args.host,
+            port=args.port,
+        )
+
+        # 存储事件循环供引擎使用
+        import backend.engine.runner as _eng_runner
+        _eng_runner._uvicorn_event_loop = _loop
+
+        app = create_app()
+        config = uvicorn.Config(
+            app, host=args.host, port=args.port,
+            log_level="info",
+            ws="websockets",
+        )
+        server = uvicorn.Server(config)
+        try:
+            _loop.run_until_complete(server.serve())
+        except KeyboardInterrupt:
+            print("\n[SERVER] 已停止")
+        return
+
     video_path = Path(args.video)
     if not video_path.exists(): print(f"[ERROR] Video not found: {video_path}"); sys.exit(1)
 
@@ -558,6 +621,93 @@ def run(args):
     print(f"\n[INFO] 4-thread pipeline: decode + YOLO(batch={batch_size}) + RTMPose + render({'smooth' if not args.no_smooth else str(args.render_fps)+'fps'})")
     print(f"{'=' * 60}")
 
+    # ═════════════════════════════════════════════════════════════════════
+    # Backend API Server (uvicorn in background thread)
+    # ═════════════════════════════════════════════════════════════════════
+    _webrtc_manager = None
+    _uvicorn_loop = None
+    session_id = args.session_id or f"smartsop-{uuid.uuid4().hex[:8]}"
+
+    if args.serve:
+        print(f"\n[SERVER] 启动 Backend API 服务...")
+        _server_ready = threading.Event()
+        _server_error = None
+
+        def _start_uvicorn():
+            nonlocal _uvicorn_loop, _server_error
+            import uvicorn
+            from backend.api.app import create_app
+            from backend.webrtc.service import init_webrtc, get_manager
+            from backend.websocket.broadcaster import get_broadcaster
+            from backend.api.v1.session import update_session_state
+
+            try:
+                # 创建新的事件循环
+                _uvicorn_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(_uvicorn_loop)
+
+                # 初始化 WebRTC 服务
+                init_webrtc()
+
+                # 初始化 WebSocket 广播器并注入事件循环
+                broadcaster = get_broadcaster()
+                broadcaster.set_event_loop(_uvicorn_loop)
+
+                # 更新会话状态
+                update_session_state(
+                    session_id=session_id,
+                    state_machine_state=state_machine.current_state.value,
+                    host=args.host,
+                    port=args.port,
+                )
+
+                # 存储事件循环供引擎使用
+                import backend.engine.runner as _eng_runner
+                _eng_runner._uvicorn_event_loop = _uvicorn_loop
+
+                app = create_app()
+                config = uvicorn.Config(
+                    app, host=args.host, port=args.port,
+                    log_level="warning",
+                    ws="websockets",
+                )
+                server = uvicorn.Server(config)
+                _server_ready.set()
+                _uvicorn_loop.run_until_complete(server.serve())
+            except Exception as e:
+                _server_error = e
+                _server_ready.set()
+                print(f"[SERVER] 启动失败: {e}")
+
+        t_server = threading.Thread(target=_start_uvicorn, daemon=True)
+        t_server.start()
+        _server_ready.wait(timeout=10.0)
+
+        if _server_error:
+            print(f"[SERVER] 错误: {_server_error}")
+        else:
+            # 获取 WebRTC manager 引用
+            from backend.webrtc.service import get_manager as _get_webrtc_mgr
+            from backend.websocket.broadcaster import get_broadcaster as _get_bc
+            try:
+                _webrtc_manager = _get_webrtc_mgr()
+                _broadcaster = _get_bc()
+                # 连接 EventBus → WebSocket 广播器
+                event_bus.set_broadcaster(_broadcaster, session_id)
+                print(f"[SERVER] 已启动: http://{args.host}:{args.port}")
+                print(f"  WebRTC Offer: POST http://{args.host}:{args.port}/webrtc/offer")
+                print(f"  WebSocket:    ws://{args.host}:{args.port}/ws/{session_id}")
+                print(f"  API Docs:     http://{args.host}:{args.port}/docs")
+                print(f"  Health:       http://{args.host}:{args.port}/health")
+                print(f"  Session:      http://{args.host}:{args.port}/api/v1/session")
+                print(f"  Engine Start: POST http://{args.host}:{args.port}/api/v1/engine/start")
+                print(f"  Engine Stop:  POST http://{args.host}:{args.port}/api/v1/engine/stop")
+            except Exception as e:
+                print(f"[SERVER] 引用获取失败: {e}")
+                _webrtc_manager = None
+    else:
+        print(f"\n[INFO] 未启用 API 服务 (添加 --serve 启动 WebRTC + WebSocket + REST)")
+
     # ── Thread 4: Render (main thread, absolute timing) ─────────────────────
     _render_start = time.time()
     _render_frame_count = 0
@@ -586,7 +736,7 @@ def run(args):
                 print(f"\n[INFO] Video finished ({fn} frames)"); break
 
             # ── 处理新的合并结果 → 发布事件 + 终端输出 ──
-            if merged is not None and merged != last_perception:
+            if merged is not None and merged is not last_perception:
                 last_perception = merged
                 _prev_state = state_machine.current_state.value
 
@@ -657,12 +807,28 @@ def run(args):
                 else:
                     print(f"\n  >>> 检测启动: {_prev_state_for_snapshot} -> {_new_state}")
                 _prev_state_for_snapshot = _new_state
+                # 更新 session API 端点状态
+                if args.serve:
+                    try:
+                        from backend.api.v1.session import update_session_state
+                        update_session_state(state_machine_state=_new_state)
+                    except Exception:
+                        pass
 
             t_now = time.time(); dt = t_now - t_prev
             fps = 1.0 / dt if dt > 0 else 0.0; t_prev = t_now
             rod_count = len(draw_result.rods) if draw_result else 0
             draw_hud(frame, fn, total_frames, fps, rod_count, is_paused,
                      device_name, _zoom_state["zoom"])
+
+            # ── WebRTC 帧推送（跨线程安全）───────────────────────────
+            if _webrtc_manager is not None and _uvicorn_loop is not None:
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        _webrtc_manager.push_frame_all(frame), _uvicorn_loop
+                    )
+                except Exception:
+                    pass
 
             cv2.imshow(window_name, frame)
             key = cv2.waitKey(1) & 0xFF
