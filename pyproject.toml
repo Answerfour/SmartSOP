@@ -24,6 +24,9 @@ backend = [
     "uvicorn[standard]>=0.20.0",
     "sqlalchemy[asyncio]>=2.0.0",
     "aiosqlite>=0.19.0",
+    "aiortc>=1.6.0",
+    "av>=11.0.0",
+    "websockets>=12.0",
 ]
 app = [
     "opencv-python>=4.8.0",

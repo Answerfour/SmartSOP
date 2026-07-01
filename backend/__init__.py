@@ -1,7 +1,7 @@
 """
 SmartSOP Backend
 ────────────────
-状态机 + 事件系统 + 规则引擎 + 评分系统 + FastAPI REST API
+状态机 + 事件系统 + 规则引擎 + 评分系统 + FastAPI REST API + WebRTC + WebSocket
 """
 
 from .state_machine import SOPState, SOPStateMachine
@@ -10,6 +10,7 @@ from .rules import RulesEngine
 from .config import Settings
 from .reports import ReportGenerator
 from .api import create_app
+from .websocket.broadcaster import EventBroadcaster, get_broadcaster
 
 __all__ = [
     "SOPState",
@@ -23,4 +24,6 @@ __all__ = [
     "Settings",
     "ReportGenerator",
     "create_app",
+    "EventBroadcaster",
+    "get_broadcaster",
 ]
