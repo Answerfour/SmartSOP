@@ -20,6 +20,26 @@ let timerSeconds  = 0;
 let timerInterval = null;
 let stepTimes     = {};
 
+/** 重置工序状态到初始状态 */
+function resetProcessState() {
+  currentStep = 0;
+  timerSeconds = 0;
+  clearInterval(timerInterval);
+  timerInterval = null;
+  stepTimes = {};
+  currentSopState = '待机';
+  renderProcessList();
+  renderProgressSteps();
+  updateProgress();
+  // 重置 SOP 状态徽章
+  const $badge = document.getElementById('sopStateBadge');
+  const $text  = document.getElementById('sopStateText');
+  const $info  = document.getElementById('sopAiInfo');
+  if ($badge) { $badge.className = 'sop-state-badge state-idle'; }
+  if ($text)  { $text.textContent = '待机'; }
+  if ($info)  { $info.textContent = ''; }
+}
+
 // ===== WebRTC 状态 =====
 let peerConnection = null;
 
@@ -183,6 +203,9 @@ async function startEngine() {
       sessionId = engineSessionId;
       console.log('[Engine] 启动成功:', data);
 
+      // 重置工序状态（新一次作业）
+      resetProcessState();
+
       // 更新 session 并重新连接 WebSocket
       if (VIDEO_CFG.wsUrl) {
         stopStateWebSocket();
@@ -231,6 +254,9 @@ async function stopEngine() {
   stopEnginePolling();
   stopWebRTC();
 
+  // 重置工序状态
+  resetProcessState();
+
   $btnEngineStart.disabled = false;
   hideLoading();
 }
@@ -261,6 +287,14 @@ async function pollEngineStatus() {
         sessionId = engineSessionId;
         updateEngineUI('running');
         if (!enginePollTimer) startEnginePolling();
+
+        // 引擎已在运行但 WebRTC 未连接 → 自动连接
+        if (!peerConnection && VIDEO_CFG.signalingUrl) {
+          console.log('[Engine] 检测到引擎已运行，自动连接 WebRTC...');
+          connectBackendWebRTC(sessionId).catch(e => {
+            console.warn('[WebRTC] 自动连接失败:', e.message);
+          });
+        }
       } else if (state === 'stopping') {
         updateEngineUI('stopping');
       } else {
@@ -346,9 +380,58 @@ async function connectBackendWebRTC(sid) {
     // 添加 recvonly transceiver 以便接收后端视频流
     peerConnection.addTransceiver('video', { direction: 'recvonly' });
 
+    // 视频流接入回调
+    function onVideoStreamReady(stream) {
+      $videoRemote.srcObject = stream;
+      $videoRemote.classList.add('active');
+      $videoPlaceholder.classList.add('hidden');
+      $videoRemote.play().catch(e => console.warn('[WebRTC] play() error:', e));
+      setRtcStatus('connected', '后端视频流已接入');
+      console.log('[WebRTC] 视频流已接入, videoWidth:', $videoRemote.videoWidth);
+    }
+
+    // 方法1: ontrack 事件（标准方式）
+    peerConnection.ontrack = (event) => {
+      console.log('[WebRTC] ontrack 触发:', event.track.kind, event.streams.length);
+      if (event.streams && event.streams[0]) {
+        onVideoStreamReady(event.streams[0]);
+      } else {
+        // 无 stream 时手动创建
+        const stream = new MediaStream([event.track]);
+        onVideoStreamReady(stream);
+      }
+    };
+
     peerConnection.onconnectionstatechange = () => {
       const s = peerConnection.connectionState;
-      if (s === 'connected')    setRtcStatus('connected', 'WebRTC 已连接');
+      console.log('[WebRTC] connectionState:', s);
+      if (s === 'connected') {
+        setRtcStatus('connected', 'WebRTC 已连接');
+        // 方法2: ontrack 未触发时，从 receiver 手动提取 track
+        if (!$videoRemote.srcObject) {
+          const receivers = peerConnection.getReceivers();
+          const videoReceiver = receivers.find(r => r.track && r.track.kind === 'video');
+          if (videoReceiver && videoReceiver.track.readyState === 'live') {
+            console.log('[WebRTC] ontrack 未触发，从 receiver 手动提取 track');
+            const stream = new MediaStream([videoReceiver.track]);
+            onVideoStreamReady(stream);
+          } else {
+            // 等待 track 变为 live（有些浏览器延迟触发）
+            const checkInterval = setInterval(() => {
+              if ($videoRemote.srcObject) { clearInterval(checkInterval); return; }
+              const vr = peerConnection.getReceivers().find(r => r.track && r.track.kind === 'video');
+              if (vr && vr.track.readyState === 'live') {
+                clearInterval(checkInterval);
+                console.log('[WebRTC] track 延迟就绪，手动提取');
+                const stream = new MediaStream([vr.track]);
+                onVideoStreamReady(stream);
+              }
+            }, 500);
+            // 10秒后停止检查
+            setTimeout(() => clearInterval(checkInterval), 10000);
+          }
+        }
+      }
       if (s === 'disconnected') setRtcStatus('disconnected', 'WebRTC 已断开');
       if (s === 'failed')       setRtcStatus('error', 'WebRTC 连接失败');
     };
@@ -370,6 +453,8 @@ async function connectBackendWebRTC(sid) {
     if (!resp.ok) throw new Error(`信令请求失败: HTTP ${resp.status}`);
     const answerData = await resp.json();
 
+    console.log('[WebRTC] Answer type:', answerData.type, 'SDP长度:', answerData.sdp.length);
+
     await peerConnection.setRemoteDescription(
       new RTCSessionDescription({ sdp: answerData.sdp, type: answerData.type })
     );
@@ -386,15 +471,6 @@ async function connectBackendWebRTC(sid) {
           console.warn('[WebRTC] ICE candidate 发送失败:', e);
         }
       }
-    };
-
-    peerConnection.ontrack = (event) => {
-      const remoteStream = event.streams[0];
-      $videoRemote.srcObject = remoteStream;
-      $videoRemote.classList.add('active');
-      $videoPlaceholder.classList.add('hidden');
-      setRtcStatus('connected', '后端视频流已接入');
-      console.log('[WebRTC] 远程视频流已接收');
     };
 
   } catch (err) {
@@ -490,7 +566,12 @@ function handleStateMessage(msg) {
       console.log(`[WS] 状态: ${msg.prev_state} → ${msg.state}`);
       currentSopState = msg.state;
       updateSopState(msg.state, msg.prev_state);
-      syncProcessFromState(msg.state);
+      // INIT_IDLE 状态表示新一轮开始（循环播放），重置工序列表
+      if (msg.state === '等待检测') {
+        resetProcessState();
+      } else {
+        syncProcessFromState(msg.state);
+      }
       break;
     case 'ai_result':
       updateAiInfo(msg.data);
@@ -499,7 +580,14 @@ function handleStateMessage(msg) {
       updateAiInfo({ score: msg.score, reason: msg.reason });
       break;
     case 'task_complete':
-      updateSopState(`任务完成: ${msg.result}`, currentSopState);
+      // 任务完成 → 同步到最后一个步骤（全部完成）
+      currentStep = PROCESSES.length;
+      renderProcessList();
+      renderProgressSteps();
+      updateProgress();
+      clearInterval(timerInterval);
+      updateSopState('S7: 完成', currentSopState);
+      console.log('[WS] 任务完成，所有工序已标记完成');
       break;
   }
 }
@@ -510,21 +598,23 @@ function updateSopState(state, prevState) {
   const $info  = document.getElementById('sopAiInfo');
   if (!$badge || !$text) return;
 
-  const displayName = state.replace(/^S\d+_/, '').replace(/_/g, ' ').trim() || state;
+  // 后端发送的是中文枚举值，如 "S1: 拆卸杠杆"、"等待检测" 等
+  // 去掉 "S\d: " 前缀，保留描述部分
+  const displayName = state.replace(/^S\d+:\s*/, '').trim() || state;
   $text.textContent = displayName;
   currentSopState = state;
 
   $badge.classList.remove('state-active', 'state-complete', 'state-idle');
-  if (state.includes('COMPLETE') || state.includes('完成') || state === 'PASS') {
+  if (state === 'S7: 完成' || state.includes('完成') || state === 'PASS') {
     $badge.classList.add('state-complete');
-  } else if (state.includes('INIT') || state === '等待检测' || state === '待机') {
+  } else if (state === '等待检测' || state === '待机' || state.includes('INIT')) {
     $badge.classList.add('state-idle');
   } else {
     $badge.classList.add('state-active');
   }
 
   if (prevState && $info) {
-    const prevDisplay = prevState.replace(/^S\d+_/, '').replace(/_/g, ' ');
+    const prevDisplay = prevState.replace(/^S\d+:\s*/, '').trim() || prevState;
     $info.textContent = `↑ ${prevDisplay}`;
     setTimeout(() => { if ($info) $info.textContent = ''; }, 4000);
   }
@@ -557,13 +647,27 @@ function updateWsStatus(state, text) {
 }
 
 function syncProcessFromState(state) {
+  // 后端 SOPState 枚举值（.value）映射到前端工序步骤索引
+  // 后端广播的是中文枚举值，如 "S0: 劳保检查"、"S1: 拆卸杠杆" 等
   const stateToStep = {
-    'S0_SAFETY_CHECK': 0, 'S1_DISASSEMBLE_LEVER': 0, 'S2_DISASSEMBLE_BALL': 1,
-    'S3_CHECK_ROD': 2, 'S4_APPLY_GREASE': 3, 'S5_ASSEMBLE_SLEEVE': 4,
-    'S6_ASSEMBLE_LEVER': 5, 'TASK_COMPLETE': 6,
+    '等待检测': -1,       // INIT_IDLE — 无激活步骤
+    'S0: 劳保检查': 0,    // S0 → 工序 0 (劳保检查)
+    'S1: 拆卸杠杆': 1,    // S1 → 工序 1 (拆解杠杆)
+    'S2: 清洁球头': 2,    // S2 → 工序 2 (拆解球头、清理胶水)
+    'S3: 检查整杆': 3,    // S3 → 工序 3 (检查高度调整阀棒)
+    'S4: 装配球头': 4,    // S4 → 工序 4 (涂装配膏、组装球头密封套)
+    'S5: 装配套筒': 5,    // S5 → 工序 5 (组装套筒)
+    'S6: 组装杠杆': 6,    // S6 → 工序 6 (组装杠杆)
+    'S7: 完成': 7,        // S7 → 全部完成
   };
   const targetStep = stateToStep[state];
-  if (targetStep === undefined || targetStep === currentStep) return;
+  if (targetStep === undefined) {
+    console.warn('[Sync] 未知状态:', state);
+    return;
+  }
+  if (targetStep === currentStep) return;
+
+  // 前进：逐步推进到目标步骤
   if (targetStep > currentStep) {
     while (currentStep < targetStep && currentStep < PROCESSES.length) {
       stepTimes[currentStep] = timerSeconds;
@@ -573,7 +677,16 @@ function syncProcessFromState(state) {
     renderProgressSteps();
     updateProgress();
     startStepTimer();
-    console.log(`[Sync] 工序同步到步骤 ${currentStep}`);
+    console.log(`[Sync] 工序同步到步骤 ${currentStep} (状态: ${state})`);
+  }
+  // 后退：重置到目标步骤（循环播放时可能后退）
+  else if (targetStep >= 0) {
+    currentStep = targetStep;
+    renderProcessList();
+    renderProgressSteps();
+    updateProgress();
+    startStepTimer();
+    console.log(`[Sync] 工序回退到步骤 ${currentStep} (状态: ${state})`);
   }
 }
 

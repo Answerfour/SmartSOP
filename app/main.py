@@ -56,7 +56,7 @@ from app.visualizer import (
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_VIDEO = (
     _PROJECT_ROOT / "storage" / "video" / "processing"
-    / "12号检修工作台_小部件检修线_20260624100634_20260624104153_323199.mp4"
+    / "12号检修工作台_小部件检修线_20260624100634_20260624104153_323199-00.10.24.073-00.19.38.532-step123.mp4"
 )
 DEFAULT_DET_MODEL = str(_PROJECT_ROOT / "models" / "detection" / "yolo12s-rod.pt")
 DEFAULT_SAFETY_MODEL = str(_PROJECT_ROOT / "models" / "detection" / "yolo12s-safety.pt")

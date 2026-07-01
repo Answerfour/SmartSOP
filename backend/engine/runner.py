@@ -311,6 +311,9 @@ class EngineController:
         except Exception as e:
             logger.warning(f"[Engine] WebRTC manager not available: {e}")
 
+        if _webrtc_manager is None or _uvicorn_loop is None:
+            logger.warning(f"[Engine] WebRTC disabled: manager={_webrtc_manager is not None}, loop={_uvicorn_loop is not None}")
+
         logger.info(f"[Engine] Starting video processing: {video_path}")
 
         # ── 视频处理循环（支持 loop）──
