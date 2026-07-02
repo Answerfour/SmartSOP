@@ -71,6 +71,7 @@ const $engineVideoInfo    = document.getElementById("engineVideoInfo");
 const $engineErrorRow     = document.getElementById("engineErrorRow");
 const $engineErrorText    = document.getElementById("engineErrorText");
 const $chkLoop            = document.getElementById("chkLoop");
+const $chkRealtime        = document.getElementById("chkRealtime");
 const $systemStatus       = document.getElementById("systemStatus");
 
 // ============================================================
@@ -195,7 +196,8 @@ async function startEngine() {
 
   try {
     const loop = $chkLoop ? $chkLoop.checked : true;
-    const result = await API.engineStart({ loop });
+    const realtime = $chkRealtime ? $chkRealtime.checked : true;
+    const result = await API.engineStart({ loop, realtime });
 
     if (result && result.data) {
       const data = result.data;
@@ -566,8 +568,8 @@ function handleStateMessage(msg) {
       console.log(`[WS] 状态: ${msg.prev_state} → ${msg.state}`);
       currentSopState = msg.state;
       updateSopState(msg.state, msg.prev_state);
-      // INIT_IDLE 状态表示新一轮开始（循环播放），重置工序列表
-      if (msg.state === '等待检测') {
+      // S0 状态表示新一轮开始，重置工序列表
+      if (msg.state === 'S0: 劳保检查') {
         resetProcessState();
       } else {
         syncProcessFromState(msg.state);
@@ -607,7 +609,7 @@ function updateSopState(state, prevState) {
   $badge.classList.remove('state-active', 'state-complete', 'state-idle');
   if (state === 'S7: 完成' || state.includes('完成') || state === 'PASS') {
     $badge.classList.add('state-complete');
-  } else if (state === '等待检测' || state === '待机' || state.includes('INIT')) {
+  } else if (state === '待机' || state.includes('INIT')) {
     $badge.classList.add('state-idle');
   } else {
     $badge.classList.add('state-active');
@@ -650,7 +652,6 @@ function syncProcessFromState(state) {
   // 后端 SOPState 枚举值（.value）映射到前端工序步骤索引
   // 后端广播的是中文枚举值，如 "S0: 劳保检查"、"S1: 拆卸杠杆" 等
   const stateToStep = {
-    '等待检测': -1,       // INIT_IDLE — 无激活步骤
     'S0: 劳保检查': 0,    // S0 → 工序 0 (劳保检查)
     'S1: 拆卸杠杆': 1,    // S1 → 工序 1 (拆解杠杆)
     'S2: 清洁球头': 2,    // S2 → 工序 2 (拆解球头、清理胶水)

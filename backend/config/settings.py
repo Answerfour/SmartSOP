@@ -21,17 +21,21 @@ class SOPConfig:
     """SOP 相关配置"""
     # S0: 劳保检查
     min_ppe_count: int = 2
-    safety_confirm_frames: int = 3
 
     # S1: 拆卸杠杆
+    lever_close_thresh: float = 50.0
     lever_rod_separation_thresh: float = 100.0
     lever_confirm_frames: int = 5
+    s1_timeout_seconds: float = 30.0
 
-    # S2: 清洁球头
+    # S2: 清洁球头（监控 detergent 静止 + rod 垂直触发）
     hand_detergent_dist_thresh: float = 50.0
     clean_confirm_frames: int = 5
+    detergent_still_thresh: float = 15.0
+    detergent_still_frames: int = 5
+    rod_vertical_confirm_frames: int = 1   # S2→S3: rod 垂直检测到即触发
 
-    # S3: 检查整杆
+    # S3: 检查整杆（终态）
     rod_lift_threshold: float = 10.0
     rod_confirm_frames: int = 3
 
@@ -99,10 +103,15 @@ class Settings:
             sop=SOPConfig(
                 min_ppe_count=sop_data.get("min_ppe_count", 2),
                 safety_confirm_frames=sop_data.get("safety_confirm_frames", 3),
+                lever_close_thresh=sop_data.get("lever_close_thresh", 50.0),
                 lever_rod_separation_thresh=sop_data.get("lever_rod_separation_thresh", 100.0),
                 lever_confirm_frames=sop_data.get("lever_confirm_frames", 5),
+                s1_timeout_seconds=sop_data.get("s1_timeout_seconds", 30.0),
                 hand_detergent_dist_thresh=sop_data.get("hand_detergent_dist_thresh", 50.0),
                 clean_confirm_frames=sop_data.get("clean_confirm_frames", 5),
+                detergent_still_thresh=sop_data.get("detergent_still_thresh", 15.0),
+                detergent_still_frames=sop_data.get("detergent_still_frames", 15),
+                rod_vertical_confirm_frames=sop_data.get("rod_vertical_confirm_frames", 1),
                 rod_lift_threshold=sop_data.get("rod_lift_threshold", 10.0),
                 rod_confirm_frames=sop_data.get("rod_confirm_frames", 3),
             ),

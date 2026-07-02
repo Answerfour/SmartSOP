@@ -23,7 +23,7 @@ router = APIRouter(prefix="/session", tags=["session"])
 # ── 全局会话状态（由 main.py 注入）───────────────────────────────────────
 _session_state: dict = {
     "session_id": "default",
-    "state_machine_state": "等待检测",
+    "state_machine_state": "S0: 劳保检查",
     "host": "0.0.0.0",
     "port": 8000,
 }

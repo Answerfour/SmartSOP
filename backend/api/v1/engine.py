@@ -30,6 +30,7 @@ class EngineStartRequest(BaseModel):
     sop_model: Optional[str] = None
     safety_model: Optional[str] = None
     loop: bool = True
+    realtime: bool = True  # True=按原始帧率播放, False=加速（不限速）
 
 
 @router.post("/start", response_model=ApiResponse)
@@ -56,6 +57,7 @@ async def engine_start(req: EngineStartRequest):
         sop_model=sop_model,
         safety_model=safety_model,
         loop=req.loop,
+        realtime=req.realtime,
     )
 
     logger.info(f"[Engine API] Start: {result}")

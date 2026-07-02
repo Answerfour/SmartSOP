@@ -7,15 +7,20 @@ sop:
   min_ppe_count: 2              # 最低劳保数量（2+件即可）
   safety_confirm_frames: 3
 
-  # S1: 拆卸杠杆
-  lever_rod_separation_thresh: 100.0  # 杠杆与杆中心距离像素阈值
+  # S1: 拆卸杠杆（detergent静止触发 → S2）
+  lever_close_thresh: 50.0             # rod与lever靠近判定阈值（像素）
+  lever_rod_separation_thresh: 100.0  # rod与lever分离判定阈值（像素）
   lever_confirm_frames: 5
+  s1_timeout_seconds: 30              # S1超时秒数
 
-  # S2: 清洁球头
+  # S2: 清洁球头（监控 detergent 静止 + rod 垂直触发 → S3）
   hand_detergent_dist_thresh: 100.0    # 手部关键点与清洁剂bbox距离阈值 (2560x1440分辨率)
   clean_confirm_frames: 5
+  detergent_still_thresh: 15.0         # 清洁剂静止判定阈值（像素，移动小于此值视为静止）
+  detergent_still_frames: 15           # 清洁剂静止判定连续帧数
+  rod_vertical_confirm_frames: 1       # rod 垂直确认帧数（检测到即触发）
 
-  # S3: 检查整杆
+  # S3: 检查整杆（终态，不再流转）
   rod_lift_threshold: 10.0
   rod_confirm_frames: 3
 

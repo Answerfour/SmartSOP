@@ -130,6 +130,39 @@ _SOP_COLORS = {
 _SOP_DEFAULT_COLOR = (200, 200, 200)
 
 
+def _draw_dashed_rect(
+    frame: np.ndarray,
+    pt1: tuple[int, int],
+    pt2: tuple[int, int],
+    color: tuple[int, int, int],
+    thickness: int = 2,
+    dash_len: int = 10,
+) -> None:
+    """绘制虚线矩形（用于卡尔曼预测框）"""
+    x1, y1 = pt1
+    x2, y2 = pt2
+    for start, end in [
+        ((x1, y1), (x2, y1)),
+        ((x2, y1), (x2, y2)),
+        ((x2, y2), (x1, y2)),
+        ((x1, y2), (x1, y1)),
+    ]:
+        dist = np.sqrt((end[0] - start[0]) ** 2 + (end[1] - start[1]) ** 2)
+        if dist < 1:
+            continue
+        n = int(dist / dash_len)
+        for i in range(0, n, 2):
+            s = (
+                int(start[0] + (end[0] - start[0]) * i / n),
+                int(start[1] + (end[1] - start[1]) * i / n),
+            )
+            e = (
+                int(start[0] + (end[0] - start[0]) * (i + 1) / n),
+                int(start[1] + (end[1] - start[1]) * (i + 1) / n),
+            )
+            cv2.line(frame, s, e, color, thickness)
+
+
 def draw_sop_detections(
     frame: np.ndarray,
     sop_detections: list[dict],
@@ -137,6 +170,7 @@ def draw_sop_detections(
     """
     绘制 SOP 目标检测框（lever, detergent, ball_joint 等）。
     不绘制 rod（由 draw_detections 负责）。
+    is_predicted=True 时使用虚线框（卡尔曼预测位置）。
 
     Args:
         frame:           视频帧
@@ -150,13 +184,21 @@ def draw_sop_detections(
         bbox = det["bbox"]
         conf = det.get("conf", 0.0)
         track_id = det.get("track_id", -1)
+        is_predicted = det.get("is_predicted", False)
         color = _SOP_COLORS.get(name, _SOP_DEFAULT_COLOR)
 
         x1, y1, x2, y2 = map(int, bbox)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
 
-        tid_str = f"#{track_id}" if track_id >= 0 else ""
-        label = f"{name}{tid_str} {conf:.2f}"
+        if is_predicted:
+            # 卡尔曼预测位置：虚线框 + [PRED] 标签
+            _draw_dashed_rect(frame, (x1, y1), (x2, y2), color, thickness=2, dash_len=10)
+            label = f"{name}#{track_id} [PRED] {conf:.2f}"
+        else:
+            # 实际检测：实线框
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            tid_str = f"#{track_id}" if track_id >= 0 else ""
+            label = f"{name}{tid_str} {conf:.2f}"
+
         font_scale = 0.55
         thickness = 1
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)

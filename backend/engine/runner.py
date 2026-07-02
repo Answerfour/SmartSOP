@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 _VIDEO_DIR = _PROJECT_ROOT / "storage" / "video"
+_SNAPSHOT_DIR = _PROJECT_ROOT / "storage" / "snapshots"
 
 
 def _point_to_bbox_dist(px: float, py: float, bbox: list) -> float:
@@ -96,6 +97,7 @@ class EngineController:
         self.imgsz: int = 640
         self.roi: tuple = (556, 355, 1635, 1119)
         self.loop: bool = True  # 循环播放
+        self.realtime: bool = True  # 实时播放（按原始帧率限速）
 
     @property
     def state(self) -> str:
@@ -115,6 +117,7 @@ class EngineController:
         sop_model: Optional[str] = None,
         safety_model: Optional[str] = None,
         loop: bool = True,
+        realtime: bool = True,
         session_id: Optional[str] = None,
     ) -> dict:
         """启动 AI 引擎"""
@@ -126,6 +129,7 @@ class EngineController:
             self._error = None
             self._session_id = session_id or f"smartsop-{uuid.uuid4().hex[:8]}"
             self.loop = loop
+            self.realtime = realtime
 
             if video_path:
                 self.video_path = video_path
@@ -248,6 +252,7 @@ class EngineController:
         _rod_det = getattr(perception, 'rod_detector', None)
         _yolo_model = _sop_det.model if _sop_det else (_rod_det.model if _rod_det else None)
         _class_names = _sop_det.class_names if _sop_det else (_rod_det.class_names if _rod_det else {})
+        _yolo_device = _sop_det._yolo_device if _sop_det else _rod_det._yolo_device
 
         # Safety 模型
         _safety_det = None
@@ -274,6 +279,13 @@ class EngineController:
         rules_engine = RulesEngine()
         event_bus = EventBus()
         event_bus.register_state_machine(state_machine)
+
+        # 每次运行创建独立截图子目录
+        _run_ts = time.strftime("%Y%m%d_%H%M%S")
+        _run_snapshot_dir = _SNAPSHOT_DIR / f"run_{_run_ts}"
+        _run_snapshot_dir.mkdir(parents=True, exist_ok=True)
+        state_machine.set_run_snapshot_dir(_run_snapshot_dir)
+        logger.info(f"[Engine] 截图目录: {_run_snapshot_dir}")
 
         # 连接 WebSocket 广播器
         _broadcaster = None
@@ -342,6 +354,11 @@ class EngineController:
                 rules_engine = RulesEngine()
                 event_bus = EventBus()
                 event_bus.register_state_machine(state_machine)
+                # 新一轮使用新的截图子目录
+                _run_ts = time.strftime("%Y%m%d_%H%M%S")
+                _run_snapshot_dir = _SNAPSHOT_DIR / f"run_{_run_ts}"
+                _run_snapshot_dir.mkdir(parents=True, exist_ok=True)
+                state_machine.set_run_snapshot_dir(_run_snapshot_dir)
                 if _broadcaster:
                     event_bus.set_broadcaster(_broadcaster, self._session_id)
                 try:
@@ -385,14 +402,24 @@ class EngineController:
             _shared["frame"] = first_frame
 
             # ── Decode 线程 ──
+            _frame_interval = 1.0 / fps_video  # 按原始帧率限速
+
             def _decode_thread():
                 nonlocal frame_no
                 while not self._stop_event.is_set():
+                    if self.realtime:
+                        _t_read = time.time()
                     ret, frm = cap.read()
                     if not ret:
                         with _lock:
                             _shared["eof"] = True
                         break
+                    # 按原始帧率限速（实时模式）
+                    if self.realtime:
+                        _elapsed = time.time() - _t_read
+                        _sleep = _frame_interval - _elapsed
+                        if _sleep > 0:
+                            time.sleep(_sleep)
                     with _lock:
                         frame_no += 1
                         _shared["frame"] = frm
@@ -434,7 +461,7 @@ class EngineController:
                         n = len(frames_list)
 
                         _cur_sm_state = state_machine.current_state.value
-                        _s0_done = not (_cur_sm_state.startswith("S0") or _cur_sm_state == "等待检测")
+                        _s0_done = not _cur_sm_state.startswith("S0")
                         run_safety = (_safety_det is not None and not _s0_done and
                                      _safety_batch_counter % _safety_every_n == 0)
                         _safety_batch_counter += n
@@ -455,7 +482,7 @@ class EngineController:
                             # YOLO 检测（predict 而非 track，由 ClassFixedTracker 管理 ID）
                             det_results = _yolo_model.predict(
                                 frame, conf=self.conf_threshold,
-                                verbose=False, imgsz=self.imgsz,
+                                verbose=False, device=_yolo_device, imgsz=self.imgsz,
                             )
                             det_result = det_results[0]
 
@@ -494,6 +521,7 @@ class EngineController:
 
                             rod_dets = []
                             sop_dets = []
+                            _det_classes = {d["class_name"] for d in _raw_dets}
                             for _det in _raw_dets:
                                 _track = _track_map.get(_det["class_name"])
                                 _tid = _track.track_id if _track else -1
@@ -509,6 +537,23 @@ class EngineController:
                                 if _det["class_name"] == "rod":
                                     rod_dets.append(det)
                                 sop_dets.append(det)
+
+                            # 添加 tracker 预测位置（目标暂时消失时的静止预测）
+                            for _track in _active_tracks:
+                                if _track.class_name not in _det_classes and _track.class_name != "rod":
+                                    sop_dets.append({
+                                        "class_id": -1,
+                                        "class_name": _track.class_name,
+                                        "bbox": _track.bbox.tolist(),
+                                        "conf": _track.conf,
+                                        "track_id": _track.track_id,
+                                        "is_predicted": True,
+                                    })
+
+                            # 按当前状态的 active_detection_classes 过滤 sop_dets
+                            # S2 及之后不再显示 lever（已被拆卸）
+                            _active_cls = state_machine.active_detection_classes
+                            sop_dets = [d for d in sop_dets if d["class_name"] in _active_cls]
 
                             perc_result = PerceptionResult(
                                 frame_id=detect_count,
@@ -595,6 +640,7 @@ class EngineController:
             _render_start = time.time()
             _render_frame_count = 0
             _prev_state = state_machine.current_state.value
+            _prev_state_for_snapshot = state_machine.current_state.value
 
             try:
                 while not self._stop_event.is_set():
@@ -629,16 +675,14 @@ class EngineController:
                                 frame_id=fn, detections=merged.safety_detections))
 
                         if use_sop_mode and merged.sop_detections:
-                            event_bus.publish_sop_detection(SOPDetectionEvent(
-                                frame_id=fn, timestamp=fn / fps_video,
-                                detections=merged.sop_detections))
-                            if merged.person_keypoints:
-                                dist, hand_kpts, det_bbox = _compute_hand_detergent_distance(
-                                    merged.person_keypoints, merged.sop_detections)
-                                if dist < float("inf"):
-                                    event_bus.publish_hand_interaction(HandInteractionEvent(
-                                        frame_id=fn, timestamp=fn / fps_video,
-                                        hand_keypoints=hand_kpts, target_bbox=det_bbox, distance=dist))
+                            # 状态感知过滤：只发布当前状态相关的检测类别
+                            _active = state_machine.active_detection_classes
+                            _filtered = [d for d in merged.sop_detections
+                                         if d["class_name"] in _active]
+                            if _filtered:
+                                event_bus.publish_sop_detection(SOPDetectionEvent(
+                                    frame_id=fn, timestamp=fn / fps_video,
+                                    detections=_filtered))
 
                         for rod in merged.rods:
                             curr_bbox = rod["bbox"]
@@ -673,6 +717,27 @@ class EngineController:
                         draw_safety_overlay(render_frame, last_perception.safety_detections,
                                            state_machine.get_safety_status())
                     draw_state_overlay(render_frame, state_machine.current_state.value)
+
+                    # 状态转换自动截图（在绘制识别框之后保存，确保截图带框）
+                    _cur_snap_state = state_machine.current_state.value
+                    if _cur_snap_state != _prev_state_for_snapshot:
+                        _pending_snap = state_machine.pop_pending_snapshot()
+                        try:
+                            import cv2 as _cv2
+                            _snap_dir = state_machine.run_snapshot_dir or _SNAPSHOT_DIR
+                            _snap_dir.mkdir(parents=True, exist_ok=True)
+                            if _pending_snap is not None:
+                                _label = _pending_snap["label"]
+                                _safe_name = _label.replace(":", "_").replace(" ", "_").replace("/", "_")
+                            else:
+                                _safe_name = _cur_snap_state.replace(":", "_").replace(" ", "_").replace("/", "_")
+                            _ts = time.strftime("%Y%m%d_%H%M%S")
+                            _snap_path = _snap_dir / f"{_safe_name}_frame{fn:05d}_{_ts}.jpg"
+                            _cv2.imwrite(str(_snap_path), render_frame)
+                            logger.info(f"[Engine] 状态截图已保存: {_snap_path}")
+                        except Exception as e:
+                            logger.debug(f"[Engine] 截图保存失败: {e}")
+                        _prev_state_for_snapshot = _cur_snap_state
 
                     # WebRTC 帧推送
                     if _webrtc_manager is not None and _uvicorn_loop is not None:

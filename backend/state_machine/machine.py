@@ -1,21 +1,23 @@
 """
 SOP State Machine
 ──────────────────
-标准作业流程状态机 INIT → S0 → S7，严格顺序执行，不允许跳跃。
+标准作业流程状态机 S0 → S1 → S2 → S3，严格顺序执行，S3 为终态。
 
-已实现的状态转换：
-  INIT: 初始等待 — 收到第一个检测结果后自动进入 S0
-  S0: 劳保检查 — 检测到 >= min_ppe_count 种 PPE，连续 N 帧确认 → 通过
-  S1: 拆卸杠杆 — lever 与 rod 中心距离超过阈值，连续 N 帧确认 → 通过
-  S2: 清洁球头 — 手部关键点与 detergent bbox 距离低于阈值，连续 N 帧确认 → 通过
-  S3: 检查整杆 — 检测到 rod 方向变化或位置提升，连续 N 帧确认 → 通过
+状态转换流程：
+  S0_SAFETY_CHECK:     PPE ≥ min_ppe_count 种连续 N 帧确认 → S1
+  S1_DISASSEMBLE_LEVER: detergent 出现并静止 N 帧 → S2
+  S2_CLEAN_BALL_JOINT: rod 变为垂直方向连续 N 帧确认 → S3
+  S3_INSPECT_ROD:      终态，保持不再流转
 
+每个状态转换时自动保存截图（由 render 层实现）。
+每次运行创建独立截图子目录（由 runner 层设置 run_snapshot_dir）。
 参数从 backend/config/rules.yaml 读取（通过 Settings）。
 """
 
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 from .states import SOPState, STATE_ORDER
 from ..events.event_types import (
@@ -34,15 +36,27 @@ def _euclidean_dist(p1, p2) -> float:
     return math.sqrt((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2)
 
 
+def _is_rod_vertical(bbox) -> bool:
+    """判断 rod bbox 是否为垂直方向（高 > 宽）"""
+    w = bbox[2] - bbox[0]
+    h = bbox[3] - bbox[1]
+    return h > w
+
+
 class SOPStateMachine:
     """
     SOP 严格顺序状态机
 
     事件驱动：
-      - handle_safety_event(event)       → INIT→S0 / S0 劳保检查
-      - handle_sop_detection(event)       → S1 拆卸杠杆 / S3 检查整杆
-      - handle_hand_interaction(event)    → S2 清洁球头
-      - handle_rod_motion(event)          → S3 检查整杆（兼容旧接口）
+      - handle_safety_event(event)       → S0 劳保检查
+      - handle_sop_detection(event)       → S1 detergent静止 / S2 rod垂直
+
+    状态感知检测过滤：
+      - active_detection_classes          → 当前状态应接收的检测类别
+      - pop_pending_snapshot()            → 获取待保存的快照请求
+
+    运行截图目录：
+      - set_run_snapshot_dir(path)        → 设置本次运行的截图子目录
     """
 
     def __init__(self, settings: Settings | None = None):
@@ -50,7 +64,7 @@ class SOPStateMachine:
             settings = Settings.from_yaml()
 
         sop = settings.sop
-        self._current_idx: int = 0  # STATE_ORDER[0] = INIT_IDLE
+        self._current_idx: int = 0  # STATE_ORDER[0] = S0_SAFETY_CHECK
 
         # ── S0 参数 ──
         self._min_ppe_count = sop.min_ppe_count
@@ -58,29 +72,21 @@ class SOPStateMachine:
         self._safety_consecutive = 0
         self._safety_passed = False
 
-        # ── S1 参数 ──
-        self._lever_sep_thresh = sop.lever_rod_separation_thresh
-        self._lever_confirm_frames = sop.lever_confirm_frames
-        self._lever_consecutive = 0
-        self._lever_passed = False
+        # ── S1 参数: detergent 出现并静止 N 帧 → S2 ──
+        self._detergent_still_thresh = sop.detergent_still_thresh
+        self._detergent_still_frames = sop.detergent_still_frames
+        self._detergent_last_center: tuple[float, float] | None = None
+        self._detergent_still_count = 0
 
-        # ── S2 参数 ──
-        self._hand_dist_thresh = sop.hand_detergent_dist_thresh
-        self._clean_confirm_frames = sop.clean_confirm_frames
-        self._clean_consecutive = 0
-        self._clean_passed = False
-
-        # ── S3 参数 ──
-        self._rod_lift_thresh = sop.rod_lift_threshold
-        self._rod_confirm_frames = sop.rod_confirm_frames
-        self._rod_initial_cy: float | None = None
-        self._rod_initial_orientation: str | None = None
-        self._rod_inspection_done = False
-        self._rod_consecutive = 0  # S3 连续帧确认计数器
+        # ── S2 参数: rod 垂直连续确认 N 帧 → S3 ──
+        self._rod_vertical_confirm_frames = sop.rod_vertical_confirm_frames
+        self._rod_vertical_consecutive = 0
 
         # ── 通用 ──
         self.events_log: list[dict] = []
         self._state_start_times: dict[str, float | None] = {}
+        self._pending_snapshot_request: dict | None = None
+        self._run_snapshot_dir: Path | None = None
 
     @property
     def current_state(self) -> SOPState:
@@ -90,190 +96,122 @@ class SOPStateMachine:
     def is_finished(self) -> bool:
         return self.current_state == SOPState.S7_FINISHED
 
+    @property
+    def run_snapshot_dir(self) -> Path | None:
+        return self._run_snapshot_dir
+
+    def set_run_snapshot_dir(self, path: Path) -> None:
+        """设置本次运行的截图子目录"""
+        self._run_snapshot_dir = path
+
     # ── S0: 劳保检查 ──────────────────────────────────────────────────────────
 
     def handle_safety_event(self, event: SafetyEvent) -> SOPState:
-        # INIT → S0: 收到第一个安全检测事件时自动启动
-        if self.current_state == SOPState.INIT_IDLE:
-            self._advance_state()
-            self.events_log.append({
-                "state": "INIT_IDLE",
-                "action": "started",
-                "frame_id": event.frame_id,
-            })
-            # 继续处理 S0 逻辑（fall through）
+        """
+        S0_SAFETY_CHECK: 检测 PPE ≥ min_ppe_count 种，连续 N 帧确认后 → S1。
+        """
+        if self.current_state == SOPState.S0_SAFETY_CHECK:
+            unique_classes: set[int] = set()
+            for det in event.detections:
+                unique_classes.add(det["class_id"])
 
-        if self.current_state != SOPState.S0_SAFETY_CHECK:
-            return self.current_state
-        if self._safety_passed:
-            return self.current_state
+            ppe_count = len(unique_classes)
 
-        if "S0" not in self._state_start_times:
-            self._state_start_times["S0"] = getattr(event, "timestamp", None)
+            if ppe_count >= self._min_ppe_count:
+                self._safety_consecutive += 1
+            else:
+                self._safety_consecutive = 0
 
-        unique_classes: set[int] = set()
-        for det in event.detections:
-            unique_classes.add(det["class_id"])
-
-        ppe_count = len(unique_classes)
-
-        if ppe_count >= self._min_ppe_count:
-            self._safety_consecutive += 1
-        else:
-            self._safety_consecutive = 0
-
-        if self._safety_consecutive >= self._safety_confirm_frames:
-            self._safety_passed = True
-            self._advance_state()
-            self.events_log.append({
-                "state": "S0_SAFETY_CHECK",
-                "action": "passed",
-                "frame_id": event.frame_id,
-                "ppe_count": ppe_count,
-                "items": sorted(unique_classes),
-            })
+            if self._safety_consecutive >= self._safety_confirm_frames:
+                self._safety_passed = True
+                self._request_snapshot("S0_劳保检查完成")
+                self._advance_state()  # S0 → S1
+                self.events_log.append({
+                    "state": "S0_SAFETY_CHECK",
+                    "action": "safety_passed",
+                    "frame_id": event.frame_id,
+                    "ppe_count": ppe_count,
+                    "items": sorted(unique_classes),
+                })
 
         return self.current_state
 
-    # ── S1: 拆卸杠杆 ──────────────────────────────────────────────────────────
+    # ── S1/S2: SOP 检测事件 ────────────────────────────────────────────
 
     def handle_sop_detection(self, event: SOPDetectionEvent) -> SOPState:
-        # ── S1: 拆卸杠杆 ──
-        if self.current_state == SOPState.S1_DISASSEMBLE_LEVER and not self._lever_passed:
+        # ── S1: detergent 出现并静止 N 帧 → S2 ────────────────────────
+        if self.current_state == SOPState.S1_DISASSEMBLE_LEVER:
             if "S1" not in self._state_start_times:
                 self._state_start_times["S1"] = event.timestamp
 
-            levers = [d for d in event.detections if d["class_name"] == "lever"]
-            rods = [d for d in event.detections if d["class_name"] == "rod"]
-
-            if levers and rods:
-                lever_center = _bbox_center(levers[0]["bbox"])
-                rod_center = _bbox_center(rods[0]["bbox"])
-                distance = _euclidean_dist(lever_center, rod_center)
-
-                if distance > self._lever_sep_thresh:
-                    self._lever_consecutive += 1
+            detergents = [d for d in event.detections if d["class_name"] == "detergent"]
+            if detergents:
+                det_center = _bbox_center(detergents[0]["bbox"])
+                if self._detergent_last_center is not None:
+                    movement = _euclidean_dist(det_center, self._detergent_last_center)
+                    if movement < self._detergent_still_thresh:
+                        self._detergent_still_count += 1
+                    else:
+                        self._detergent_still_count = 0
                 else:
-                    self._lever_consecutive = 0
-            else:
-                if rods and not levers:
-                    self._lever_consecutive += 1
-                else:
-                    self._lever_consecutive = 0
+                    # 首次出现 detergent，计为第 1 帧静止
+                    self._detergent_still_count = 1
+                self._detergent_last_center = det_center
 
-            if self._lever_consecutive >= self._lever_confirm_frames:
-                self._lever_passed = True
-                self._advance_state()
-                self.events_log.append({
-                    "state": "S1_DISASSEMBLE_LEVER",
-                    "action": "passed",
-                    "frame_id": event.frame_id,
-                    "timestamp": event.timestamp,
-                })
+                if self._detergent_still_count >= self._detergent_still_frames:
+                    self._request_snapshot("S1_detergent静止触发")
+                    self._advance_state()  # S1 → S2
+                    # 重置 detergent 静止计数（S2 可能需要）
+                    self._detergent_still_count = 0
+                    self._detergent_last_center = None
+                    self.events_log.append({
+                        "state": "S1_DISASSEMBLE_LEVER",
+                        "action": "detergent_still_trigger",
+                        "frame_id": event.frame_id,
+                        "timestamp": event.timestamp,
+                        "still_frames": self._detergent_still_frames,
+                    })
 
-        # ── S3: 检查整杆 ──
-        if self.current_state == SOPState.S3_INSPECT_ROD and not self._rod_inspection_done:
-            if "S3" not in self._state_start_times:
-                self._state_start_times["S3"] = event.timestamp
+        # ── S2: rod 垂直连续 N 帧 → S3 ─────────────────────────────────
+        elif self.current_state == SOPState.S2_CLEAN_BALL_JOINT:
+            if "S2" not in self._state_start_times:
+                self._state_start_times["S2"] = event.timestamp
 
             rods = [d for d in event.detections if d["class_name"] == "rod"]
             if rods:
                 rod_bbox = rods[0]["bbox"]
-                cy = (rod_bbox[1] + rod_bbox[3]) / 2
-                if self._rod_initial_cy is None:
-                    self._rod_initial_cy = cy
-                    w = rod_bbox[2] - rod_bbox[0]
-                    h = rod_bbox[3] - rod_bbox[1]
-                    self._rod_initial_orientation = "horizontal" if w > h else "vertical"
-
-                y_lifted = (self._rod_initial_cy - cy) > self._rod_lift_thresh
-                w = rod_bbox[2] - rod_bbox[0]
-                h = rod_bbox[3] - rod_bbox[1]
-                curr_orient = "horizontal" if w > h else "vertical"
-                orient_changed = curr_orient != self._rod_initial_orientation
-
-                if y_lifted or orient_changed:
-                    self._rod_consecutive += 1
+                if _is_rod_vertical(rod_bbox):
+                    self._rod_vertical_consecutive += 1
                 else:
-                    self._rod_consecutive = 0
+                    self._rod_vertical_consecutive = 0
 
-                if self._rod_consecutive >= self._rod_confirm_frames:
-                    self._rod_inspection_done = True
-                    self._advance_state()
+                if self._rod_vertical_consecutive >= self._rod_vertical_confirm_frames:
+                    self._request_snapshot("S2_rod垂直触发")
+                    self._advance_state()  # S2 → S3
                     self.events_log.append({
-                        "state": "S3_INSPECT_ROD",
-                        "action": "passed",
+                        "state": "S2_CLEAN_BALL_JOINT",
+                        "action": "rod_vertical_trigger",
                         "frame_id": event.frame_id,
                         "timestamp": event.timestamp,
-                        "trigger": "y_lifted" if y_lifted else "orientation_changed",
+                        "vertical_frames": self._rod_vertical_confirm_frames,
                     })
 
+        # S3: 终态，不做任何状态流转
+        # 仅记录日志供检查回溯
+        elif self.current_state == SOPState.S3_INSPECT_ROD:
+            if "S3" not in self._state_start_times:
+                self._state_start_times["S3"] = event.timestamp
+
         return self.current_state
 
-    # ── S2: 清洁球头 ──────────────────────────────────────────────────────────
+    # ── 兼容旧接口（不再触发状态转换）──────────────────────────────────────────
 
     def handle_hand_interaction(self, event: HandInteractionEvent) -> SOPState:
-        if self.current_state != SOPState.S2_CLEAN_BALL_JOINT:
-            return self.current_state
-        if self._clean_passed:
-            return self.current_state
-
-        if "S2" not in self._state_start_times:
-            self._state_start_times["S2"] = event.timestamp
-
-        if event.distance < self._hand_dist_thresh:
-            self._clean_consecutive += 1
-        else:
-            self._clean_consecutive = 0
-
-        if self._clean_consecutive >= self._clean_confirm_frames:
-            self._clean_passed = True
-            self._advance_state()
-            self.events_log.append({
-                "state": "S2_CLEAN_BALL_JOINT",
-                "action": "passed",
-                "frame_id": event.frame_id,
-                "timestamp": event.timestamp,
-                "min_distance": event.distance,
-            })
-
+        """手部交互事件（保留接口，不触发状态转换）"""
         return self.current_state
 
-    # ── S3: 检查整杆（兼容旧 RodMotionEvent 接口）─────────────────────────────
-
     def handle_rod_motion(self, event: RodMotionEvent) -> SOPState:
-        if self.current_state != SOPState.S3_INSPECT_ROD:
-            return self.current_state
-        if self._rod_inspection_done:
-            return self.current_state
-
-        if "S3" not in self._state_start_times:
-            self._state_start_times["S3"] = None
-
-        if self._rod_initial_cy is None:
-            cy = (event.bbox[1] + event.bbox[3]) / 2
-            self._rod_initial_cy = cy
-            self._rod_initial_orientation = event.orientation
-
-        cy = (event.bbox[1] + event.bbox[3]) / 2
-        y_lifted = (self._rod_initial_cy - cy) > self._rod_lift_thresh
-        orientation_changed = event.orientation_changed
-
-        if y_lifted or orientation_changed:
-            self._rod_consecutive += 1
-        else:
-            self._rod_consecutive = 0
-
-        if self._rod_consecutive >= self._rod_confirm_frames:
-            self._rod_inspection_done = True
-            self._advance_state()
-            self.events_log.append({
-                "state": "S3_INSPECT_ROD",
-                "action": "passed",
-                "frame_id": event.frame_id,
-                "trigger": "y_lifted" if y_lifted else "orientation_changed",
-            })
-
+        """杆运动事件（保留接口，不触发状态转换）"""
         return self.current_state
 
     # ── 预留接口 (S4-S6) ─────────────────────────────────────────────────────
@@ -299,6 +237,36 @@ class SOPStateMachine:
         self._current_idx = len(STATE_ORDER) - 1
         return self.current_state
 
+    # ── 状态感知检测过滤 ──────────────────────────────────────────────────
+
+    @property
+    def active_detection_classes(self) -> set[str]:
+        """
+        当前状态应接收的 SOP 检测类别。
+        感知层应据此过滤输出，确保每个状态只处理相关目标。
+        """
+        state = self.current_state
+        if state == SOPState.S0_SAFETY_CHECK:
+            return {"rod", "lever"}
+        elif state == SOPState.S1_DISASSEMBLE_LEVER:
+            return {"rod", "lever", "detergent"}
+        elif state == SOPState.S2_CLEAN_BALL_JOINT:
+            return {"rod", "detergent"}
+        elif state == SOPState.S3_INSPECT_ROD:
+            return {"rod"}
+        else:
+            return {"rod"}
+
+    def pop_pending_snapshot(self) -> dict | None:
+        """获取并清除待保存的快照请求（含自定义标签）"""
+        req = self._pending_snapshot_request
+        self._pending_snapshot_request = None
+        return req
+
+    def _request_snapshot(self, label: str) -> None:
+        """设置快照请求（由 render 层消费）"""
+        self._pending_snapshot_request = {"label": label}
+
     # ── 内部工具 ──────────────────────────────────────────────────────────────
 
     def _advance_state(self) -> None:
@@ -313,16 +281,21 @@ class SOPStateMachine:
         }
 
     def get_lever_status(self) -> dict:
-        return {"passed": self._lever_passed, "consecutive_frames": self._lever_consecutive}
+        return {
+            "detergent_still_count": self._detergent_still_count,
+            "detergent_still_frames": self._detergent_still_frames,
+        }
 
     def get_clean_status(self) -> dict:
-        return {"passed": self._clean_passed, "consecutive_frames": self._clean_consecutive}
+        return {
+            "rod_vertical_consecutive": self._rod_vertical_consecutive,
+            "rod_vertical_confirm_frames": self._rod_vertical_confirm_frames,
+        }
 
     def get_rod_status(self) -> dict:
         return {
-            "inspection_done": self._rod_inspection_done,
-            "initial_cy": self._rod_initial_cy,
-            "initial_orientation": self._rod_initial_orientation,
+            "state": self.current_state.value,
+            "is_terminal": self.current_state == SOPState.S3_INSPECT_ROD,
         }
 
     def get_state_start_time(self, state_name: str) -> float | None:

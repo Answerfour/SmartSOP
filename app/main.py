@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ai-engine"))
 from perception import PerceptionPipeline, SOPPerceptionPipeline
 from perception import _expand_to_person, PerceptionResult, classify_orientation
 from utils import compute_rod_motion
+from tracking import ClassFixedTracker
 
 # ── 后端 ─────────────────────────────────────────────────────────────────────
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -66,14 +67,16 @@ DEFAULT_SOP_MODEL = str(_PROJECT_ROOT / "models" / "detection" / "yolo12s-sop.pt
 _SNAPSHOT_DIR = _PROJECT_ROOT / "storage" / "snapshots"
 
 
-def save_state_snapshot(frame: np.ndarray, frame_no: int, prev_state: str, new_state: str) -> None:
+def save_state_snapshot(frame: np.ndarray, frame_no: int, prev_state: str, new_state: str,
+                        snapshot_dir: Path | None = None) -> None:
     """状态转换时保存关键帧到 snapshots 目录"""
-    _SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    _dir = snapshot_dir or _SNAPSHOT_DIR
+    _dir.mkdir(parents=True, exist_ok=True)
     # Windows 文件名不允许特殊字符，替换掉冒号和空格
     safe_state = new_state.replace(":", "_").replace(" ", "_").replace("/", "_")
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     filename = f"{safe_state}_frame{frame_no:05d}_{timestamp}.jpg"
-    filepath = _SNAPSHOT_DIR / filename
+    filepath = _dir / filename
     cv2.imwrite(str(filepath), frame)
     print(f"  [SNAPSHOT] 状态转换截图已保存: {filepath}")
 
@@ -298,11 +301,11 @@ def run(args):
     # ── 提取模型引用（供 YOLO 线程使用）────────────────────────────
     _sop_det = getattr(perception, 'sop_detector', None)
     _rod_det = getattr(perception, 'rod_detector', None)
-    # YOLO model 对象（用 model.track() 实现检测+跟踪一体化）
+    # YOLO model 对象（predict() 检测 + ClassFixedTracker 固定ID跟踪）
     _yolo_model = _sop_det.model if _sop_det is not None else (_rod_det.model if _rod_det is not None else None)
     if _yolo_model is not None:
         _yolo_device = _sop_det._yolo_device if _sop_det else _rod_det._yolo_device
-        print(f"[INFO] YOLO model.track() 模式 (device={_yolo_device})")
+        print(f"[INFO] YOLO predict() + ClassFixedTracker 模式 (device={_yolo_device})")
 
     # ── Safety 模型（可选，单独加载）──────────────────────────────────
     _safety_det = None
@@ -326,6 +329,13 @@ def run(args):
     rules_engine = RulesEngine()
     event_bus = EventBus()
     event_bus.register_state_machine(state_machine)
+
+    # 每次运行创建独立截图子目录
+    _run_ts = time.strftime("%Y%m%d_%H%M%S")
+    _run_snapshot_dir = _SNAPSHOT_DIR / f"run_{_run_ts}"
+    _run_snapshot_dir.mkdir(parents=True, exist_ok=True)
+    state_machine.set_run_snapshot_dir(_run_snapshot_dir)
+    print(f"[INFO] 截图目录: {_run_snapshot_dir}")
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened(): print(f"[ERROR] Cannot open video: {video_path}"); sys.exit(1)
@@ -378,7 +388,6 @@ def run(args):
         print(f"[INFO] 渲染={args.render_fps}FPS (去掉 --no-smooth 可切换原始帧率播放)")
     else:
         render_interval = 1.0 / fps_video
-        skip_frames = max(2, int(fps_video / 10))  # 每 ~10 帧检测一次，保证流畅
         print(f"[INFO] 平滑模式: 渲染={fps_video:.1f}FPS, 检测每{skip_frames}帧")
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -390,6 +399,8 @@ def run(args):
     _stop = threading.Event()
     _pose_needed = threading.Event()
 
+    _class_tracker = ClassFixedTracker(max_lost_frames=-1)
+
     _shared = {
         "frame": first_frame.copy(),
         "frame_no": 0,
@@ -399,38 +410,45 @@ def run(args):
         "eof": False,
     }
 
-    # ── Thread 1: Decode (read + drop frames) ─────────────────────────────
+    # ── Thread 1: Decode (逐帧读取，按原始帧率限速) ─────────────────────
     def _decode_thread():
         nonlocal frame_no
+        _frame_interval = 1.0 / fps_video  # 按原始帧率限速
         while not _stop.is_set():
             with _lock:
                 is_paused = paused
             if is_paused:
                 time.sleep(0.01)
                 continue
+            _t_read = time.time()
             ret, frm = cap.read()
             if not ret:
                 with _lock:
                     _shared["eof"] = True
                 break
+            # 按原始帧率限速，确保播放节奏与视频时间轴对齐
+            _elapsed = time.time() - _t_read
+            _sleep = _frame_interval - _elapsed
+            if _sleep > 0:
+                time.sleep(_sleep)
             with _lock:
                 frame_no += 1
                 _shared["frame"] = frm
                 _shared["frame_no"] = frame_no
                 fn = frame_no
-            if fn % skip_frames == 1:
-                item = (frm.copy(), fn)
+            # 所有帧都入队，由 YOLO 线程控制推理频率
+            item = (frm.copy(), fn)
+            try:
+                _frame_q.put_nowait(item)
+            except queue.Full:
+                try:
+                    _frame_q.get_nowait()
+                except queue.Empty:
+                    pass
                 try:
                     _frame_q.put_nowait(item)
                 except queue.Full:
-                    try:
-                        _frame_q.get_nowait()
-                    except queue.Empty:
-                        pass
-                    try:
-                        _frame_q.put_nowait(item)
-                    except queue.Full:
-                        pass
+                    pass
 
     # ── Thread 2: YOLO Inference (batch=N, no pose) ───────────────────────
     def _yolo_thread():
@@ -442,12 +460,14 @@ def run(args):
 
         while not _stop.is_set():
             try:
-                # ── 攒批 ──
+                # ── 攒批（所有帧入队，非推理帧仅跳过不做 YOLO） ──
                 batch = []
                 while len(batch) < batch_size:
                     try:
                         item = _frame_q.get(timeout=0.5)
-                        batch.append(item)
+                        # skip_frames 控制推理频率：只有符合条件的帧才做推理
+                        if item[1] % skip_frames == 1:
+                            batch.append(item)
                     except queue.Empty:
                         break
                 if not batch:
@@ -459,7 +479,7 @@ def run(args):
 
                 # ── Safety: S0 完成后停止检测，否则每 N 帧跑一次 ──────────
                 _cur_sm_state = state_machine.current_state.value
-                _s0_done = not (_cur_sm_state.startswith("S0") or _cur_sm_state == "等待检测")
+                _s0_done = not _cur_sm_state.startswith("S0")
                 run_safety = (_safety_det is not None and not _s0_done and
                              _safety_batch_counter % _safety_every_n == 0)
                 _safety_batch_counter += n
@@ -468,57 +488,88 @@ def run(args):
                 else:
                     safety_batch = [[] for _ in range(n)]
 
-                # ── YOLO model.track() 逐帧（检测 + ByteTrack 一体化）──────
+                # ── YOLO predict() + ClassFixedTracker（每个类别固定ID）────
                 for i in range(n):
                     detect_count += 1
                     fn = fns[i]
                     frame = frames_list[i]
-                    h_f, w_f = frame.shape[:2]
 
-                    # model.track() = YOLO 检测 + ByteTrack 跟踪（C++ 优化）
-                    track_results = _yolo_model.track(
-                        frame,
-                        conf=args.conf,
-                        persist=True,
-                        tracker="bytetrack.yaml",
-                        verbose=False,
-                        imgsz=args.imgsz,
+                    # YOLO 检测（predict 而非 track，由 ClassFixedTracker 管理 ID）
+                    det_results = _yolo_model.predict(
+                        frame, conf=args.conf,
+                        verbose=False, device=_yolo_device, imgsz=args.imgsz,
                     )
-                    result = track_results[0]
+                    det_result = det_results[0]
 
-                    # 解析检测结果 + ROI 过滤
+                    # 解析检测 → 按类别保留最高置信度 + ROI 过滤
+                    _raw_dets: list[dict] = []
+                    if det_result.boxes is not None and len(det_result.boxes) > 0:
+                        _boxes = det_result.boxes.xyxy.cpu().numpy()
+                        _confs = det_result.boxes.conf.cpu().numpy()
+                        _cls_ids = det_result.boxes.cls.cpu().numpy().astype(int)
+
+                        _best_per_cls: dict[int, tuple] = {}
+                        for j in range(len(_boxes)):
+                            _cid = int(_cls_ids[j])
+                            _c = float(_confs[j])
+                            if _cid not in _best_per_cls or _c > _best_per_cls[_cid][1]:
+                                _best_per_cls[_cid] = (_boxes[j], _c)
+
+                        for _cid, (_bbox, _conf) in _best_per_cls.items():
+                            _bx1, _by1, _bx2, _by2 = _bbox
+                            if roi:
+                                _cx = (_bx1 + _bx2) / 2
+                                _cy = (_by1 + _by2) / 2
+                                _rx, _ry, _rw, _rh = roi
+                                if _cx < _rx or _cx > _rx + _rw or _cy < _ry or _cy > _ry + _rh:
+                                    continue
+                            _name = _class_names.get(_cid, f"cls{_cid}")
+                            _raw_dets.append({
+                                "class_id": _cid, "class_name": _name,
+                                "bbox": _bbox.tolist(),
+                                "conf": _conf,
+                            })
+
+                    # ClassFixedTracker 更新：每个类别固定 track_id + 卡尔曼平滑
+                    _active_tracks = _class_tracker.update(_raw_dets)
+                    _track_map = {t.class_name: t for t in _active_tracks}
+
                     rod_dets = []
                     sop_dets = []
-                    _raw_det_count = 0
+                    _raw_det_count = len(_raw_dets)
+                    _det_classes = {d["class_name"] for d in _raw_dets}
+                    for _det in _raw_dets:
+                        _track = _track_map.get(_det["class_name"])
+                        _tid = _track.track_id if _track else -1
+                        _smooth_bbox = _track.bbox.tolist() if _track else _det["bbox"]
+                        det = {
+                            "class_id": _det["class_id"],
+                            "class_name": _det["class_name"],
+                            "bbox": _smooth_bbox,
+                            "conf": _det["conf"],
+                            "track_id": _tid,
+                        }
+                        if _det["class_name"] == "rod":
+                            rod_dets.append(det)
+                        sop_dets.append(det)
 
-                    if result.boxes is not None and result.boxes.id is not None:
-                        boxes = result.boxes.xyxy.cpu().numpy()
-                        track_ids = result.boxes.id.cpu().numpy().astype(int)
-                        class_ids = result.boxes.cls.cpu().numpy().astype(int)
-                        confs = result.boxes.conf.cpu().numpy()
-                        _raw_det_count = len(boxes)
+                    # 添加 tracker 预测位置（目标暂时消失时的静止预测）
+                    for _track in _active_tracks:
+                        if _track.class_name not in _det_classes and _track.class_name != "rod":
+                            sop_dets.append({
+                                "class_id": -1,
+                                "class_name": _track.class_name,
+                                "bbox": _track.bbox.tolist(),
+                                "conf": _track.conf,
+                                "track_id": _track.track_id,
+                                "is_predicted": True,
+                            })
 
-                        for j in range(len(boxes)):
-                            bx1, by1, bx2, by2 = boxes[j]
-                            if roi:
-                                cx = (bx1 + bx2) / 2
-                                cy = (by1 + by2) / 2
-                                rx, ry, rw, rh = roi
-                                if cx < rx or cx > rx + rw or cy < ry or cy > ry + rh:
-                                    continue
-
-                            cid = int(class_ids[j])
-                            name = _class_names.get(cid, f"cls{cid}")
-                            det = {
-                                "class_id": cid,
-                                "class_name": name,
-                                "bbox": boxes[j].tolist(),
-                                "conf": float(confs[j]),
-                                "track_id": int(track_ids[j]),
-                            }
-                            if name == "rod":
-                                rod_dets.append(det)
-                            sop_dets.append(det)
+                    # 按当前状态的 active_detection_classes 过滤 sop_dets
+                    # S2 及之后不再显示 lever（已被拆卸）
+                    if use_sop_mode:
+                        _active_cls = state_machine.active_detection_classes
+                        sop_dets = [d for d in sop_dets if d["class_name"] in _active_cls]
 
                     # 构建 PerceptionResult
                     perc_result = PerceptionResult(
@@ -527,7 +578,7 @@ def run(args):
                         sop_detections=sop_dets if use_sop_mode else [],
                     )
 
-                    # Rod 跟踪结果（来自 model.track()）
+                    # Rod 跟踪结果（ClassFixedTracker 固定ID）
                     for rod in rod_dets:
                         orientation = classify_orientation(np.array(rod["bbox"]))
                         perc_result.rods.append({
@@ -750,16 +801,14 @@ def run(args):
                         frame_id=fn, detections=merged.safety_detections))
 
                 if use_sop_mode and merged.sop_detections:
-                    event_bus.publish_sop_detection(SOPDetectionEvent(
-                        frame_id=fn, timestamp=fn / fps_video,
-                        detections=merged.sop_detections))
-                    if merged.person_keypoints:
-                        dist, hand_kpts, det_bbox = _compute_hand_detergent_distance(
-                            merged.person_keypoints, merged.sop_detections)
-                        if dist < float("inf"):
-                            event_bus.publish_hand_interaction(HandInteractionEvent(
-                                frame_id=fn, timestamp=fn / fps_video,
-                                hand_keypoints=hand_kpts, target_bbox=det_bbox, distance=dist))
+                    # 状态感知过滤：只发布当前状态相关的检测类别
+                    _active = state_machine.active_detection_classes
+                    _filtered = [d for d in merged.sop_detections
+                                 if d["class_name"] in _active]
+                    if _filtered:
+                        event_bus.publish_sop_detection(SOPDetectionEvent(
+                            frame_id=fn, timestamp=fn / fps_video,
+                            detections=_filtered))
 
                 for rod in merged.rods:
                     curr_bbox = rod["bbox"]
@@ -806,11 +855,17 @@ def run(args):
             # ── 状态转换截图（在绘制识别框之后保存，确保截图带框）──────────
             _new_state = state_machine.current_state.value
             if _new_state != _prev_state_for_snapshot:
-                if _prev_state_for_snapshot != "等待检测":
-                    print(f"\n  >>> 状态完成: {_prev_state_for_snapshot} -> {_new_state}")
-                    save_state_snapshot(frame, fn, _prev_state_for_snapshot, _new_state)
+                _pending_snap = state_machine.pop_pending_snapshot()
+                if _pending_snap is not None:
+                    # 使用自定义标签保存快照
+                    save_state_snapshot(frame, fn, _prev_state_for_snapshot,
+                                        _pending_snap["label"],
+                                        snapshot_dir=_run_snapshot_dir)
+                    print(f"\n  >>> 状态完成: {_prev_state_for_snapshot} -> {_new_state} [{_pending_snap['label']}]")
                 else:
-                    print(f"\n  >>> 检测启动: {_prev_state_for_snapshot} -> {_new_state}")
+                    print(f"\n  >>> 状态转换: {_prev_state_for_snapshot} -> {_new_state}")
+                    save_state_snapshot(frame, fn, _prev_state_for_snapshot, _new_state,
+                                        snapshot_dir=_run_snapshot_dir)
                 _prev_state_for_snapshot = _new_state
                 # 更新 session API 端点状态
                 if args.serve:
@@ -819,6 +874,13 @@ def run(args):
                         update_session_state(state_machine_state=_new_state)
                     except Exception:
                         pass
+
+            # ── 待处理快照请求（状态机主动请求的额外截图）────────────
+            _snap_req = state_machine.pop_pending_snapshot()
+            if _snap_req is not None:
+                save_state_snapshot(frame, fn, state_machine.current_state.value,
+                                    _snap_req["label"],
+                                    snapshot_dir=_run_snapshot_dir)
 
             t_now = time.time(); dt = t_now - t_prev
             fps = 1.0 / dt if dt > 0 else 0.0; t_prev = t_now
