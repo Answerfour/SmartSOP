@@ -248,6 +248,11 @@ def run(args):
         import backend.engine.runner as _eng_runner
         _eng_runner._uvicorn_event_loop = _loop
 
+        # 设置默认视频路径（前端点击启动时使用此路径）
+        _engine = _eng_runner.get_engine_controller()
+        _engine.video_path = str(DEFAULT_VIDEO)
+        print(f"  默认视频:   {DEFAULT_VIDEO}")
+
         app = create_app()
         config = uvicorn.Config(
             app, host=args.host, port=args.port,

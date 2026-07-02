@@ -187,6 +187,7 @@ class EngineController:
             from perception import PerceptionPipeline, SOPPerceptionPipeline
             from perception import _expand_to_person, PerceptionResult, classify_orientation
             from utils import compute_rod_motion
+            from tracking import ClassFixedTracker
             from backend import (
                 SOPStateMachine, RulesEngine, Settings,
                 SafetyEvent, RodMotionEvent, EventBus,
@@ -359,6 +360,9 @@ class EngineController:
             roi = self.roi
             render_interval = 1.0 / fps_video
 
+            # 类别固定ID跟踪器（每个类别始终唯一 track_id，短暂消失后恢复同一 ID）
+            _class_tracker = ClassFixedTracker(max_lost_frames=-1)
+
             # 帧队列（decode → YOLO）
             _frame_q = queue.Queue(maxsize=self.batch_size * 2)
             _lock = threading.Lock()
@@ -448,40 +452,63 @@ class EngineController:
                             if _yolo_model is None:
                                 continue
 
-                            track_results = _yolo_model.track(
-                                frame, conf=self.conf_threshold, persist=True,
-                                tracker="bytetrack.yaml", verbose=False, imgsz=self.imgsz,
+                            # YOLO 检测（predict 而非 track，由 ClassFixedTracker 管理 ID）
+                            det_results = _yolo_model.predict(
+                                frame, conf=self.conf_threshold,
+                                verbose=False, imgsz=self.imgsz,
                             )
-                            result = track_results[0]
+                            det_result = det_results[0]
+
+                            # 解析检测 → 按类别保留最高置信度
+                            _raw_dets: list[dict] = []
+                            if det_result.boxes is not None and len(det_result.boxes) > 0:
+                                _boxes = det_result.boxes.xyxy.cpu().numpy()
+                                _confs = det_result.boxes.conf.cpu().numpy()
+                                _cls_ids = det_result.boxes.cls.cpu().numpy().astype(int)
+
+                                _best_per_cls: dict[int, tuple] = {}
+                                for j in range(len(_boxes)):
+                                    _cid = int(_cls_ids[j])
+                                    _c = float(_confs[j])
+                                    if _cid not in _best_per_cls or _c > _best_per_cls[_cid][1]:
+                                        _best_per_cls[_cid] = (_boxes[j], _c)
+
+                                for _cid, (_bbox, _conf) in _best_per_cls.items():
+                                    _bx1, _by1, _bx2, _by2 = _bbox
+                                    if roi:
+                                        _cx = (_bx1 + _bx2) / 2
+                                        _cy = (_by1 + _by2) / 2
+                                        _rx, _ry, _rw, _rh = roi
+                                        if _cx < _rx or _cx > _rx + _rw or _cy < _ry or _cy > _ry + _rh:
+                                            continue
+                                    _name = _class_names.get(_cid, f"cls{_cid}")
+                                    _raw_dets.append({
+                                        "class_id": _cid, "class_name": _name,
+                                        "bbox": _bbox.tolist(),
+                                        "conf": _conf,
+                                    })
+
+                            # ClassFixedTracker 更新：每个类别固定 track_id + 卡尔曼平滑
+                            _active_tracks = _class_tracker.update(_raw_dets)
+                            _track_map = {t.class_name: t for t in _active_tracks}
 
                             rod_dets = []
                             sop_dets = []
-
-                            if result.boxes is not None and result.boxes.id is not None:
-                                boxes = result.boxes.xyxy.cpu().numpy()
-                                track_ids = result.boxes.id.cpu().numpy().astype(int)
-                                class_ids = result.boxes.cls.cpu().numpy().astype(int)
-                                confs = result.boxes.conf.cpu().numpy()
-
-                                for j in range(len(boxes)):
-                                    bx1, by1, bx2, by2 = boxes[j]
-                                    if roi:
-                                        cx = (bx1 + bx2) / 2
-                                        cy = (by1 + by2) / 2
-                                        rx, ry, rw, rh = roi
-                                        if cx < rx or cx > rx + rw or cy < ry or cy > ry + rh:
-                                            continue
-                                    cid = int(class_ids[j])
-                                    name = _class_names.get(cid, f"cls{cid}")
-                                    det = {
-                                        "class_id": cid, "class_name": name,
-                                        "bbox": boxes[j].tolist(),
-                                        "conf": float(confs[j]),
-                                        "track_id": int(track_ids[j]),
-                                    }
-                                    if name == "rod":
-                                        rod_dets.append(det)
-                                    sop_dets.append(det)
+                            for _det in _raw_dets:
+                                _track = _track_map.get(_det["class_name"])
+                                _tid = _track.track_id if _track else -1
+                                # 使用卡尔曼平滑后的 bbox
+                                _smooth_bbox = _track.bbox.tolist() if _track else _det["bbox"]
+                                det = {
+                                    "class_id": _det["class_id"],
+                                    "class_name": _det["class_name"],
+                                    "bbox": _smooth_bbox,
+                                    "conf": _det["conf"],
+                                    "track_id": _tid,
+                                }
+                                if _det["class_name"] == "rod":
+                                    rod_dets.append(det)
+                                sop_dets.append(det)
 
                             perc_result = PerceptionResult(
                                 frame_id=detect_count,
