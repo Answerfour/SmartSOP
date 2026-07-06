@@ -47,9 +47,9 @@ class SignalingHandler:
         if RTCSessionDescription is None:
             raise ImportError("aiortc is required for WebRTC signaling")
 
-        # 创建或获取 peer
+        # 创建或获取 peer；若已有 peer 但连接已关闭，则重建
         peer = self._manager.get_peer(session_id)
-        if peer is None:
+        if peer is None or peer.pc.connectionState in ("closed", "failed"):
             peer = await self._manager.create_peer(session_id)
 
         # 设置远端描述

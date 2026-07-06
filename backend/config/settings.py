@@ -21,6 +21,7 @@ class SOPConfig:
     """SOP 相关配置"""
     # S0: 劳保检查
     min_ppe_count: int = 2
+    safety_confirm_frames: int = 3
 
     # S1: 拆卸杠杆
     lever_close_thresh: float = 50.0
