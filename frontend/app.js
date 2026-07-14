@@ -478,6 +478,11 @@ async function connectBackendWebRTC(sid) {
   } catch (err) {
     console.error('[WebRTC] 连接失败:', err);
     setRtcStatus('error', `连接失败: ${err.message}`);
+    // 清理失败的 peerConnection，让 pollEngineStatus 可以自动重试
+    if (peerConnection) {
+      peerConnection.close();
+      peerConnection = null;
+    }
     throw err;
   }
 }
@@ -486,6 +491,11 @@ function stopWebRTC() {
   if (peerConnection) {
     peerConnection.close();
     peerConnection = null;
+  }
+  // 通知后端关闭旧连接，避免下次 offer 命中 closed 状态
+  if (sessionId && VIDEO_CFG.signalingUrl) {
+    fetch(`${VIDEO_CFG.signalingUrl}/webrtc/close/${sessionId}`, { method: 'POST' })
+      .catch(() => {}); // 静默失败
   }
   if ($videoRemote) {
     $videoRemote.srcObject = null;
