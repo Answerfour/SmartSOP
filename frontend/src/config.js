@@ -4,7 +4,7 @@
  *  修改本文件即可调整系统所有参数，无需改动其他代码
  * ============================================================
  */
-const CONFIG = {
+export const CONFIG = {
 
   // ─────────────────────────────────────
   //  服务器地址设置
@@ -37,24 +37,6 @@ const CONFIG = {
       displayName: "系统管理员",
       role: "管理员",
     },
-    {
-      username: "hra",
-      password: "123456",
-      displayName: "黄工",
-      role: "操作员",
-    },
-    {
-      username: "zyc",
-      password: "123456",
-      displayName: "朱工",
-      role: "操作员",
-    },
-    {
-      username: "lh",
-      password: "123456",
-      displayName: "刘工",
-      role: "操作员",
-    },
   ],
 
   // ─────────────────────────────────────
@@ -76,19 +58,16 @@ const CONFIG = {
       id: "DCD-200A",
       name: "一型",
       desc: "高度调节杆适用一型车型",
-      // specs: "额定电压 220V / 额定电流 200A / 防护等级 IP54",
     },
     {
       id: "DCD-400B",
       name: "二型",
       desc: "高度调节杆适用二型车型",
-      // specs: "额定电压 380V / 额定电流 400A / 防护等级 IP65",
     },
     {
       id: "DCD-100C",
       name: "复兴号",
       desc: "高度调节杆适用复兴号车型",
-      // specs: "额定电压 220V / 额定电流 100A / 防护等级 IP42",
     },
   ],
 
@@ -113,7 +92,7 @@ const CONFIG = {
       video: {
         width:  { ideal: 1920 },
         height: { ideal: 1080 },
-        facingMode: "user",       // "user" 前置 / "environment" 后置
+        facingMode: "user",       // "user" 前置 / "environment" 后端
       },
       audio: false,
     },
@@ -211,3 +190,5 @@ const CONFIG = {
   },
 
 };
+
+export default CONFIG;

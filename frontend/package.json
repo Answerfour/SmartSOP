@@ -1,0 +1,21 @@
+{
+  "name": "smartsop-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SmartSOP 工序流程检测系统前端（Vue 3 + Vite + Pinia）",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "serve": "node server.js"
+  },
+  "dependencies": {
+    "pinia": "^2.2.6",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "vite": "^6.0.3"
+  }
+}

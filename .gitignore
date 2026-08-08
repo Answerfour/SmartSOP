@@ -120,6 +120,12 @@ test-results/
 .pytype/
 
 # =====================
+# Node.js
+# =====================
+node_modules/
+package-lock.json.bak
+
+# =====================
 # Docker
 # =====================
 docker-compose.override.yml
